@@ -1444,7 +1444,8 @@ tl_restore_terminal_for_exit(void)
     return;
   }
 
-  written = write(STDOUT_FILENO, withdraw, sizeof(withdraw) - 1);
+  written = write(STDOUT_FILENO, withdraw, itl_g_extended_keys_active
+      ? sizeof(withdraw) - 1 : sizeof("\x1b[?2004l") - 1);
   if (itl_g_full_screen) {
     written = write(STDOUT_FILENO, ITL_MOUSE_OFF, sizeof(ITL_MOUSE_OFF) - 1);
     written = write(STDOUT_FILENO, "\x1b[?1049l", 8);
@@ -2530,8 +2531,11 @@ itl_prompt_render_cut(const char *prompt,
     *out_width = 0;
     return strlen(prompt);
   }
-  budget     = cols - ITL_PROMPT_ELLIPSIS_WIDTH - ITL_PROMPT_MIN_INPUT_CELLS;
-  dropped    = itl_cstr_width_walk(prompt, prompt_width - budget, &cut_offset);
+  const char *last_row = strrchr(prompt, '\n');
+  last_row = last_row != NULL ? last_row + 1 : prompt;
+  budget   = cols - ITL_PROMPT_ELLIPSIS_WIDTH - ITL_PROMPT_MIN_INPUT_CELLS;
+  dropped  = itl_cstr_width_walk(last_row, prompt_width - budget, &cut_offset);
+  cut_offset += (size_t) (last_row - prompt);
   *out_width = ITL_PROMPT_ELLIPSIS_WIDTH + (prompt_width - dropped);
   return cut_offset;
 }
@@ -2846,7 +2850,8 @@ itl_string_acquire_cstr(const itl_string_t *str,
   char  *block;
   size_t block_size = str->size + 4;
 
-  if (itl_string_to_cstr(str, storage, storage_size) == TL_SUCCESS) {
+  if (str->size < storage_size &&
+      itl_string_to_cstr(str, storage, storage_size) == TL_SUCCESS) {
     return storage;
   }
 
@@ -3165,6 +3170,7 @@ ITL_DEF ITL_THREAD_LOCAL int itl_g_edit_mode_start = -1;
 
 ITL_DEF ITL_THREAD_LOCAL itl_vi_operator_kind itl_g_vi_pending_operator =
     ITL_VI_OP_NONE;
+ITL_DEF ITL_THREAD_LOCAL size_t            itl_g_vi_operator_count   = 0;
 ITL_DEF ITL_THREAD_LOCAL size_t            itl_g_vi_pending_count    = 0;
 ITL_DEF ITL_THREAD_LOCAL char              itl_g_vi_pending_register = 0;
 ITL_DEF ITL_THREAD_LOCAL itl_vi_find_state itl_g_vi_find = ITL_ZERO_INIT;
@@ -3491,6 +3497,7 @@ ITL_DEF void
 itl_vi_reset_pending(void)
 {
   itl_g_vi_pending_operator = ITL_VI_OP_NONE;
+  itl_g_vi_operator_count   = 0;
   itl_g_vi_pending_count    = 0;
   itl_g_vi_pending_register = 0;
 }
@@ -3832,6 +3839,7 @@ itl_history_save_draft(itl_le_t *le)
 ITL_DEF void
 itl_history_restore_draft(itl_le_t *le)
 {
+  itl_g_redo_count = 0;
   itl_le_clear_line(le);
   if (itl_g_history_draft != NULL) {
     itl_string_copy(le->line, itl_g_history_draft);
@@ -3857,6 +3865,7 @@ itl_history_show_selected(itl_le_t *le)
 {
   size_t offset = itl_history_index_to_offset(le->history_selected_index);
 
+  itl_g_redo_count = 0;
   itl_le_clear_line(le);
   if (itl_history_read_entry_buffered(offset, le->line)) {
     le->cursor_position = le->line->length;
@@ -4946,7 +4955,6 @@ itl_history_scan_fd(ITL_FILE file)
   size_t                     entry_start       = 0;
   size_t                     file_pos          = 0;
   size_t                     retained_limit    = itl_g_history_limit;
-  uint8_t                    last_byte         = (uint8_t) '\n';
   itl_history_record_meter_t meter             = {0, false};
 
   if (!ITL_FILE_SEEK(file, 0)) {
@@ -4978,8 +4986,6 @@ itl_history_scan_fd(ITL_FILE file)
        newline ends an entry. */
     for (i = 0; i < (size_t) read_amount; ++i, ++file_pos) {
       uint8_t ch = (uint8_t) file_buffer[i];
-
-      last_byte = ch;
 
       if (is_escape_pending) {
         is_escape_pending = false;
@@ -5026,8 +5032,7 @@ itl_history_scan_fd(ITL_FILE file)
      entry ends with a newline. Remember when the file did not end on a newline
      so the next append separates itself from that line. */
   itl_g_history_file_size = file_pos;
-  itl_g_history_ends_with_newline =
-      (file_pos == 0) || (last_byte == (uint8_t) '\n');
+  itl_g_history_ends_with_newline = entry_start == file_pos;
   if (itl_g_history_count > retained_limit) {
     size_t removed_count = itl_g_history_count - retained_limit;
     itl_g_history_head =
@@ -5204,9 +5209,11 @@ itl_history_load_from_file(const char *path)
   }
 
   if (!itl_history_scan_fd(file)) {
+    int scan_errno = errno;
     ITL_FILE_CLOSE(file);
     itl_g_history_free();
     itl_g_history_file_is_bad = true;
+    errno = itl_g_history_file_errno = scan_errno;
     return TL_ERROR;
   }
 
@@ -5229,7 +5236,6 @@ itl_history_append_to_file(const itl_string_t *str,
 {
   ITL_FILE       append_file;
   itl_char_buf_t buffer;
-  itl_char_buf_t durable_buffer;
   const char    *durable_data;
   size_t         durable_size;
   long           real_end;
@@ -5239,8 +5245,8 @@ itl_history_append_to_file(const itl_string_t *str,
   size_t         new_offset;
   bool           is_duplicate = false;
   bool           had_private_unterminated_tail;
-  bool           has_durable_buffer      = false;
-  bool           needs_durable_separator = false;
+  size_t         private_separator_size = 0;
+  size_t         durable_separator_size = (size_t) -1;
 
   itl_g_last_history_event_number = 0;
   if (itl_g_history_path == NULL || itl_g_history_file_is_bad ||
@@ -5298,7 +5304,8 @@ itl_history_append_to_file(const itl_string_t *str,
   /* The escaped entry and its two separators are the whole record, so the
      encode grows the buffer at most once. */
   itl_char_buf_init(&buffer);
-  itl_char_buf_reserve(&buffer, str->size * 2 + 2);
+  itl_char_buf_reserve(&buffer, str->size * 2 + 3);
+  itl_char_buf_append_bytes(&buffer, "\\\n", 2);
 
   /* When the file does not end on a newline, write a separator first so the new
      entry starts its own physical line instead of gluing onto the previous one.
@@ -5320,7 +5327,7 @@ itl_history_append_to_file(const itl_string_t *str,
         unterminated_offset = itl_g_history_read_buffer_offset + position + 1;
       }
     }
-    itl_char_buf_append_byte(&buffer, '\n');
+    private_separator_size = is_escape_pending ? 2 : 1;
   }
 
   itl_char_buf_append_string_escaped(&buffer, str);
@@ -5347,44 +5354,50 @@ itl_history_append_to_file(const itl_string_t *str,
     return false;
   }
   if (real_end > 0) {
-    char last_byte;
-
-    if (!ITL_FILE_SEEK(append_file, (size_t) real_end - 1) ||
-        ITL_READ(append_file, &last_byte, 1) != 1 ||
-        ITL_FILE_SEEK_END(append_file) != real_end)
-    {
+    /* An escaped final newline is data. An unmatched final backslash needs
+       a second backslash before the record delimiter. */
+    char   tail[64];
+    size_t end = (size_t) real_end;
+    bool   has_final_newline = false;
+    bool   odd = false;
+    while (end > 0) {
+      size_t n = ITL_MIN(end, sizeof(tail));
+      end -= n;
+      if (!ITL_FILE_SEEK(append_file, end) ||
+          (int) ITL_READ(append_file, tail, n) != (int) n) break;
+      if (end + n == (size_t) real_end && tail[n - 1] == '\n') {
+        --n;
+        has_final_newline = true;
+      }
+      while (n > 0 && tail[n - 1] == '\\') { odd = !odd; --n; }
+      if (n != 0 || end == 0) {
+        durable_separator_size = has_final_newline ? (size_t) odd : 1 + (size_t) odd;
+        break;
+      }
+    }
+    if (durable_separator_size == (size_t) -1 ||
+        ITL_FILE_SEEK_END(append_file) != real_end) {
+      int saved_errno = errno != 0 ? errno : EIO;
       ITL_FILE_CLOSE(append_file);
       ITL_FREE(buffer.data);
       itl_g_history_file_is_bad = true;
-      itl_g_history_file_errno  = errno != 0 ? errno : EIO;
+      errno = itl_g_history_file_errno = saved_errno;
       return false;
     }
-    needs_durable_separator = last_byte != '\n';
+  } else {
+    durable_separator_size = 0;
   }
-  new_offset = private_end + (had_private_unterminated_tail ? 1 : 0);
+  new_offset = private_end + private_separator_size;
 
-  durable_data = buffer.data;
-  durable_size = buffer.size;
-  if (needs_durable_separator != had_private_unterminated_tail) {
-    size_t private_record_offset = had_private_unterminated_tail ? 1 : 0;
-
-    itl_char_buf_init(&durable_buffer);
-    has_durable_buffer = true;
-    itl_char_buf_reserve(&durable_buffer, buffer.size + 1);
-    if (needs_durable_separator)
-      itl_char_buf_append_byte(&durable_buffer, '\n');
-    itl_char_buf_append_bytes(&durable_buffer,
-                              buffer.data + private_record_offset,
-                              buffer.size - private_record_offset);
-    durable_data = durable_buffer.data;
-    durable_size = durable_buffer.size;
-  }
+  /* Two spare prefix bytes let the durable record use its own separator
+     without copying the escaped payload when the two snapshots differ. */
+  durable_data = buffer.data + 2 - durable_separator_size;
+  durable_size = buffer.size - 2 + durable_separator_size;
 
   if (itl_write_all(append_file, durable_data, durable_size) < durable_size) {
     ITL_TRACELN("could not append to history file (%s): %s\n",
                 itl_g_history_path, strerror(errno));
     ITL_FILE_CLOSE(append_file);
-    if (has_durable_buffer) ITL_FREE(durable_buffer.data);
     ITL_FREE(buffer.data);
     itl_g_history_file_is_bad = true;
     itl_g_history_file_errno  = errno != 0 ? errno : EIO;
@@ -5394,7 +5407,6 @@ itl_history_append_to_file(const itl_string_t *str,
   actual_end = ITL_FILE_TELL(append_file);
   if (actual_end < 0) actual_end = real_end + (long) durable_size;
   if (ITL_FILE_CLOSE(append_file) != 0) {
-    if (has_durable_buffer) ITL_FREE(durable_buffer.data);
     ITL_FREE(buffer.data);
     itl_g_history_file_is_bad = true;
     itl_g_history_file_errno  = errno != 0 ? errno : EIO;
@@ -5407,15 +5419,14 @@ itl_history_append_to_file(const itl_string_t *str,
     itl_history_push_offset(unterminated_offset, unterminated_offset);
     itl_g_history_total_count += 1;
   }
-  itl_history_push_offset(new_offset, (size_t) real_end +
-                                          (needs_durable_separator ? 1 : 0));
+  itl_history_push_offset(new_offset, (size_t) real_end + durable_separator_size);
   itl_g_history_total_count += 1;
   itl_g_last_history_event_number = itl_g_history_total_count;
-  itl_history_append_read_buffer(private_end, buffer.data, buffer.size);
+  itl_history_append_read_buffer(private_end, buffer.data + 2 - private_separator_size,
+                                 buffer.size - 2 + private_separator_size);
   ITL_TRACELN("appended history entry at offset %zu, %zu entries now\n",
               new_offset, itl_g_history_count);
 
-  if (has_durable_buffer) ITL_FREE(durable_buffer.data);
   ITL_FREE(buffer.data);
 
   return true;
@@ -7643,33 +7654,26 @@ itl_le_view_rows(size_t tty_rows)
   return tty_rows > 3 ? tty_rows - 2 : 1;
 }
 
-/* Reports whether the block could be taller than view_rows, from a bound that
-   counts every newline and every wrap a double-width glyph could cause. The
-   metrics pass runs only when this holds. */
+/* A glyph can break before and after itself. On wider rows, an early wrap
+   leaves at most three cells unused before a four-cell tab. */
 ITL_DEF bool
-itl_le_may_exceed_view(const itl_le_t *le, size_t cols, size_t view_rows)
+itl_le_may_exceed_view(const itl_le_t *le, size_t cols, size_t indent,
+                       size_t view_rows)
 {
-  size_t newline_count = 0;
-  size_t i;
-
-  if (itl_g_view_is_active || itl_g_full_screen) {
+  if (itl_g_view_is_active || itl_g_full_screen || le->prompt_rows >= view_rows)
     return true;
-  }
-  /* Every codepoint could be a newline, so this bound needs no scan. */
-  if (le->prompt_rows + 2 + le->line->length + (2 * le->line->length) / cols <=
-      view_rows)
-  {
-    return false;
-  }
-  for (i = 0; i < le->line->length; ++i) {
-    if (ITL_LE_IS_NEWLINE(le->line->chars[i])) {
-      newline_count += 1;
-    }
-  }
+  size_t extra_rows = view_rows - le->prompt_rows - 1;
+  if (le->line->length <= extra_rows / 2) return false;
+  if (cols <= indent + 3 || extra_rows == 0) return true;
 
-  return le->prompt_rows + newline_count + 1 + (2 * le->line->length) / cols +
-             1 >
-         view_rows;
+  size_t capacity = cols - indent - 3;
+  size_t wraps = 1 + (4 * le->line->length) / capacity;
+  if (wraps > extra_rows) return true;
+  for (size_t i = 0; i < le->line->length; ++i) {
+    if (ITL_LE_IS_NEWLINE(le->line->chars[i]) && ++wraps > extra_rows)
+      return true;
+  }
+  return false;
 }
 
 /* Breaks the row like itl_le_tty_break_row, while only the rows from view_top
@@ -8036,26 +8040,24 @@ itl_prefix_hint(char *out, size_t out_size)
     keys[keys_length++] = '"';
     keys[keys_length++] = itl_g_vi_pending_register;
   }
-  if (is_vi_held && itl_g_vi_pending_count > 0) {
-    size_t count       = itl_g_vi_pending_count;
-    size_t digit_count = 0;
-
-    while (count > 0 && digit_count < sizeof(digits)) {
-      digits[digit_count++] = (char) ('0' + (count % 10));
-      count /= 10;
+  if (is_vi_held) {
+    size_t part;
+    for (part = 0; part < 2; ++part) {
+      size_t count = part == 0 ? itl_g_vi_operator_count : itl_g_vi_pending_count;
+      size_t digit_count = 0;
+      while (count > 0 && digit_count < sizeof(digits)) {
+        digits[digit_count++] = (char) ('0' + count % 10);
+        count /= 10;
+      }
+      while (digit_count > 0) keys[keys_length++] = digits[--digit_count];
+      if (part == 0 && itl_g_vi_pending_operator == ITL_VI_OP_WRAP) {
+        keys[keys_length++] = 'g';
+        keys[keys_length++] = 'q';
+      } else if (part == 0 && itl_g_vi_pending_operator != ITL_VI_OP_NONE) {
+        keys[keys_length++] = itl_g_vi_pending_operator == ITL_VI_OP_DELETE ? 'd'
+                            : itl_g_vi_pending_operator == ITL_VI_OP_CHANGE ? 'c' : 'y';
+      }
     }
-    while (digit_count > 0) {
-      keys[keys_length++] = digits[--digit_count];
-    }
-  }
-  if (is_vi_held && itl_g_vi_pending_operator == ITL_VI_OP_WRAP) {
-    keys[keys_length++] = 'g';
-    keys[keys_length++] = 'q';
-  } else if (is_vi_held && itl_g_vi_pending_operator != ITL_VI_OP_NONE) {
-    keys[keys_length++] = (itl_g_vi_pending_operator == ITL_VI_OP_DELETE) ? 'd'
-                          : (itl_g_vi_pending_operator == ITL_VI_OP_CHANGE)
-                              ? 'c'
-                              : 'y';
   }
 
   switch (itl_g_prefix_kind) {
@@ -9330,7 +9332,7 @@ itl_le_tty_refresh_frame(itl_le_t *le)
   size_t view_rows             = itl_le_view_rows(tty_rows);
   size_t view_top              = 0;
   size_t view_end              = (size_t) -1;
-  if (itl_le_may_exceed_view(le, cols, view_rows)) {
+  if (itl_le_may_exceed_view(le, cols, indent, view_rows)) {
 #if !defined NDEBUG
     itl_g_debug_metrics_scan_count += 1;
 #endif
@@ -9692,9 +9694,15 @@ itl_le_tty_refresh_frame(itl_le_t *le)
           le->prompt, le->prompt_width, tty_cols, &col);
       if (prompt_cut == 0) {
         itl_char_buf_append_cstr(b, le->prompt);
-      } else if (col > 0) {
-        itl_char_buf_append_cstr(b, ITL_PROMPT_ELLIPSIS);
-        itl_char_buf_append_cstr(b, le->prompt + prompt_cut);
+      } else {
+        const char *last_break = strrchr(le->prompt, '\n');
+        if (last_break != NULL)
+          itl_char_buf_append_bytes(b, le->prompt,
+                                    (size_t) (last_break + 1 - le->prompt));
+        if (col > 0) {
+          itl_char_buf_append_cstr(b, ITL_PROMPT_ELLIPSIS);
+          itl_char_buf_append_cstr(b, le->prompt + prompt_cut);
+        }
       }
     } else {
       col = itl_le_prompt_indent(le, cols);
@@ -11283,6 +11291,9 @@ itl_ghost_update(itl_le_t *le)
     if (newline != NULL) {
       *newline        = '\0';
       itl_g_ghost_len = (size_t) (newline - itl_g_ghost);
+      if (itl_g_ghost_should_replace_line) {
+        itl_g_ghost_sticky_target[line_byte_len + itl_g_ghost_len] = '\0';
+      }
       if (itl_g_ghost_len == 0) {
         itl_ghost_clear();
         itl_g_ghost_sticky_target[0] = '\0';
@@ -11686,6 +11697,9 @@ itl_menu_directory_sgr(void)
 
 ITL_DEF tl_status_code
 itl_le_key_handle(itl_le_t *le, int esc);
+
+ITL_DEF tl_status_code
+itl_le_key_handle_bounded(itl_le_t *le, int esc, size_t delete_limit);
 ITL_DEF void
 itl_vi_move_paragraph(itl_le_t *le, bool is_forward);
 ITL_DEF void
@@ -11976,7 +11990,7 @@ itl_menu_append_colored_cell(itl_char_buf_t          *b,
 
   itl_char_buf_reserve(b, b->size + text_bytes + width);
 
-  while (byte_offset < text_bytes && drawn < text_width) {
+  while (byte_offset < text_bytes) {
     size_t active     = span_count;
     size_t step_bytes = 0;
     size_t step_width = 0;
@@ -12354,10 +12368,10 @@ itl_menu_append_elided(itl_char_buf_t *b,
                        size_t          length,
                        size_t          width)
 {
-  size_t keep  = width > 3 ? width - 3 : width;
-  size_t drawn = itl_char_buf_append_visible(b, text, length, keep, false);
+  size_t keep = itl_menu_cell_text_width(text, length, width);
+  itl_char_buf_append_visible(b, text, length, keep, false);
 
-  if (width > 3 && itl_visible_width(text, length) > drawn) {
+  if (keep < width) {
     itl_char_buf_append_cstr(b, "...");
   }
 }
@@ -13617,6 +13631,14 @@ itl_complete_gather(itl_le_t      *le,
   frame_due_ms            = itl_g_idle_due_ms + (uint64_t) itl_g_idle_delay_ms;
   while (handled == TL_COMPLETE_PENDING) {
     itl_wait_outcome outcome = itl_le_wait_for_input(le, true);
+
+    if (outcome == ITL_WAIT_REDRAW) {
+      if (*out_is_drawn) itl_menu_erase();
+      itl_g_tty_should_refresh_text = true;
+      itl_le_tty_refresh(le);
+      if (*out_is_drawn) itl_loading_frame_draw(le);
+      continue;
+    }
 
     if (itl_g_loading_source != NULL && !*out_is_drawn &&
         outcome != ITL_WAIT_KEY && outcome != ITL_WAIT_FAILED &&
@@ -15852,6 +15874,12 @@ itl_completion_menu_loop(itl_le_t              *le,
         le->cursor_position = result.path_query_start;
       } else if (kind == TL_KEY_END) {
         le->cursor_position = result.token_end;
+      } else if (kind == TL_KEY_DELETE) {
+        if (before < result.token_end) {
+          size_t length = le->line->length;
+          itl_le_key_handle_bounded(le, key, result.token_end - before);
+          result.token_end -= length - le->line->length;
+        }
       } else if (kind == TL_KEY_LEFT) {
         tl_status_code edit_code = itl_le_key_handle(le, key);
 
@@ -15862,9 +15890,7 @@ itl_completion_menu_loop(itl_le_t              *le,
         tl_status_code edit_code = itl_le_key_handle(le, key);
 
         if (edit_code != TL_SUCCESS) return edit_code;
-        if (kind == TL_KEY_DELETE) {
-          if (result.token_end > before) result.token_end--;
-        } else if (le->cursor_position < before) {
+        if (le->cursor_position < before) {
           result.token_end -= before - le->cursor_position;
         }
         if (le->cursor_position < result.path_query_start)
@@ -16516,7 +16542,7 @@ itl_completion_handle_tab(itl_le_t *le, tl_status_code *out_code)
    an erase can still widen the search. Returns the status the caller must
    return. */
 ITL_DEF tl_status_code
-itl_history_menu(itl_le_t *le)
+itl_history_menu(itl_le_t *le, tl_completion *result)
 {
   static const itl_menu_source history_source = {
       itl_history_menu_gather,
@@ -16535,7 +16561,6 @@ itl_history_menu(itl_le_t *le)
       true,
       true};
 
-  tl_completion result;
   char          original_line[ITL_STRING_MAX_LEN];
   char          resulting_line[ITL_STRING_MAX_LEN];
   size_t        original_size = le->line->size;
@@ -16544,21 +16569,19 @@ itl_history_menu(itl_le_t *le)
       TL_SUCCESS;
   tl_status_code status;
 
-  memset(&result, 0, sizeof(result));
-
-  if (!itl_history_menu_gather(le, &result)) {
+  if (result->count == 0) {
     if (le->line->length == 0 || itl_history_search_count() == 0 ||
         (!itl_g_history_search_snapshot.is_active &&
          itl_g_history_path == NULL))
     {
       return TL_SUCCESS;
     }
-    itl_menu_empty_candidates(&result);
-    result.token_start = 0;
-    result.token_end   = le->line->length;
+    itl_menu_empty_candidates(result);
+    result->token_start = 0;
+    result->token_end   = le->line->length;
   }
 
-  status = itl_completion_menu(le, &result, &history_source);
+  status = itl_completion_menu(le, result, &history_source);
   if (itl_g_history_search_snapshot.is_active && has_original_line &&
       itl_string_to_cstr(le->line, resulting_line, sizeof(resulting_line)) ==
           TL_SUCCESS &&
@@ -17449,6 +17472,12 @@ itl_key_is_vertical(int kind)
 ITL_DEF tl_status_code
 itl_le_key_handle(itl_le_t *le, int esc)
 {
+  return itl_le_key_handle_bounded(le, esc, SIZE_MAX);
+}
+
+ITL_DEF tl_status_code
+itl_le_key_handle_bounded(itl_le_t *le, int esc, size_t delete_limit)
+{
   int                prev_control    = itl_g_last_control;
   itl_le_action_kind previous_action = itl_g_le_action;
 
@@ -17720,9 +17749,6 @@ itl_le_key_handle(itl_le_t *le, int esc)
     if (esc & TL_MOD_CTRL && le->line->length > 0) {
       steps = ITL_LE_STEPS_TO_TOKEN_BACKWARD(le);
       if (steps > 0) {
-        if (le->cursor_position <= steps) {
-          steps = le->cursor_position + 1;
-        }
         itl_le_kill(le, steps - 1, true, previous_action);
       }
     } else if (le->cursor_position > 0) {
@@ -17733,13 +17759,14 @@ itl_le_key_handle(itl_le_t *le, int esc)
   } break;
 
   case TL_KEY_DELETE: {
+    if (le->cursor_position >= le->line->length) break;
+    size_t count = (esc & TL_MOD_CTRL) ? ITL_LE_STEPS_TO_TOKEN_FORWARD(le)
+        : itl_le_grapheme_end(le->line, le->cursor_position) - le->cursor_position;
+    count = ITL_MIN(count, delete_limit);
     if (esc & TL_MOD_CTRL) {
-      itl_le_kill(le, ITL_LE_STEPS_TO_TOKEN_FORWARD(le), false,
-                  previous_action);
-    } else if (le->cursor_position < le->line->length) {
-      ITL_LE_ERASE_FORWARD(le,
-                           itl_le_grapheme_end(le->line, le->cursor_position) -
-                               le->cursor_position);
+      itl_le_kill(le, count, false, previous_action);
+    } else {
+      ITL_LE_ERASE_FORWARD(le, count);
     }
   } break;
 
@@ -18656,18 +18683,17 @@ ITL_DEF int
 itl_history_select(itl_le_t *le, tl_status_code *out_code)
 {
   int result = TL_KEY_UNKN;
+  tl_completion entries;
 
   *out_code = TL_SUCCESS;
   itl_hint_hold(le);
   itl_history_search_snapshot_begin();
 
-  if (itl_g_history_select_callback != NULL) {
-    tl_completion entries;
+  if (itl_g_history_select_callback != NULL || itl_g_completion_menu_enabled) {
     const char   *chosen = NULL;
 
-    memset(&entries, 0, sizeof(entries));
-
-    if (itl_history_menu_gather(le, &entries)) {
+    if (itl_history_menu_gather(le, &entries) &&
+        itl_g_history_select_callback != NULL) {
       int host_result = itl_g_history_select_callback(entries.candidates,
                                                       entries.count, &chosen);
 
@@ -18686,7 +18712,7 @@ itl_history_select(itl_le_t *le, tl_status_code *out_code)
   }
 
   if (itl_g_completion_menu_enabled) {
-    *out_code = itl_history_menu(le);
+    *out_code = itl_history_menu(le, &entries);
     goto done;
   }
 
@@ -19408,7 +19434,8 @@ ITL_DEF void
 itl_vi_operator_line(itl_le_t            *le,
                      itl_vi_operator_kind op,
                      int                  doubled_key,
-                     size_t               count)
+                     size_t               count,
+                     bool                 should_record)
 {
   itl_utf8_t none  = ITL_ZERO_INIT;
   size_t     start = itl_le_line_start_of(le, le->cursor_position);
@@ -19422,7 +19449,7 @@ itl_vi_operator_line(itl_le_t            *le,
     end = itl_le_line_end_of(le, end + 1);
   }
 
-  itl_vi_record_operator(op, doubled_key, none, count);
+  if (should_record) itl_vi_record_operator(op, doubled_key, none, count);
 
   if (op == ITL_VI_OP_WRAP) {
     itl_le_wrap_lines(le, start, end);
@@ -19441,7 +19468,7 @@ itl_vi_operator_line(itl_le_t            *le,
     le->cursor_position = start;
     ITL_LE_ERASE_FORWARD(le, end - start);
     itl_g_edit_mode = TL_EDIT_MODE_VI_INSERT;
-    itl_vi_start_insert_recording();
+    if (should_record) itl_vi_start_insert_recording();
     return;
   }
 
@@ -19481,6 +19508,7 @@ itl_vi_apply_bare_motion(itl_le_t  *le,
 ITL_DEF void
 itl_vi_do_replace(itl_le_t *le, itl_utf8_t ch, size_t count)
 {
+  bool is_changed = false;
   size_t i;
   size_t new_size = le->line->size;
 
@@ -19490,6 +19518,8 @@ itl_vi_do_replace(itl_le_t *le, itl_utf8_t ch, size_t count)
 
   /* A wider replacement can grow the line past the output buffer. */
   for (i = 0; i < count; ++i) {
+    if (!itl_utf8_equal(le->line->chars[le->cursor_position + i], ch))
+      is_changed = true;
     new_size =
         new_size - le->line->chars[le->cursor_position + i].size + ch.size;
   }
@@ -19497,7 +19527,11 @@ itl_vi_do_replace(itl_le_t *le, itl_utf8_t ch, size_t count)
     return;
   }
 
-  itl_undo_push_closed(le);
+  if (!is_changed) {
+    le->cursor_position += count - 1;
+    return;
+  }
+  itl_le_begin_edit(le);
 
   for (i = 0; i < count; ++i) {
     le->line->chars[le->cursor_position + i] = ch;
@@ -19510,29 +19544,21 @@ itl_vi_do_replace(itl_le_t *le, itl_utf8_t ch, size_t count)
 ITL_DEF void
 itl_vi_do_tilde(itl_le_t *le, size_t count)
 {
-  size_t i;
+  size_t start = le->cursor_position;
+  size_t end = start + ITL_MIN(count, le->line->length - start);
+  bool did_begin = false;
 
-  /* A no-op tilde on an empty line or at the line end changes nothing, so it
-     must not push an undo snapshot and clear the redo stack. */
-  if (le->cursor_position >= le->line->length) {
-    return;
-  }
-
-  itl_undo_push_closed(le);
-
-  for (i = 0; i < count && le->cursor_position < le->line->length; ++i) {
-    itl_utf8_t *ch = &le->line->chars[le->cursor_position];
-    if (ch->size == 1) {
-      uint8_t b = ch->bytes[0];
-      if (isupper(b)) {
-        ch->bytes[0] = (uint8_t) tolower(b);
-      } else if (islower(b)) {
-        ch->bytes[0] = (uint8_t) toupper(b);
-      }
+  for (size_t i = start; i < end; ++i) {
+    itl_utf8_t *ch = &le->line->chars[i];
+    uint8_t b = ch->bytes[0];
+    if (ch->size != 1 || !(isupper(b) || islower(b))) continue;
+    if (!did_begin) {
+      itl_le_begin_edit(le);
+      did_begin = true;
     }
-    itl_le_move_right(le, 1);
+    ch->bytes[0] = (uint8_t) (isupper(b) ? tolower(b) : toupper(b));
   }
-
+  le->cursor_position = end;
   itl_vi_clamp_command_cursor(le);
 }
 
@@ -19664,16 +19690,13 @@ itl_vi_repeat_last_change(itl_le_t *le)
     bool is_doubled = (motion_key == 'd' || motion_key == 'c' ||
                        motion_key == 'y' || motion_key == 'q');
     bool did_apply  = false;
-    bool has_insert_text =
-        itl_g_vi_last_change.did_enter_insert &&
-        itl_g_vi_last_change.inserted_text != NULL &&
-        itl_string_to_cstr(itl_g_vi_last_change.inserted_text, text,
-                           sizeof(text)) == TL_SUCCESS;
+    const itl_string_t *inserted = itl_g_vi_last_change.did_enter_insert
+        ? itl_g_vi_last_change.inserted_text : NULL;
 
     itl_g_vi_pending_register = 0;
 
     if (is_doubled) {
-      itl_vi_operator_line(le, op, motion_key, count);
+      itl_vi_operator_line(le, op, motion_key, count, false);
       did_apply = true;
     } else {
       bool   is_inclusive, is_valid;
@@ -19689,8 +19712,11 @@ itl_vi_repeat_last_change(itl_le_t *le)
 
     itl_g_vi_is_recording_insert = false;
 
-    if (did_apply && has_insert_text) {
-      itl_le_insert_cstr(le, text);
+    if (did_apply && inserted != NULL) {
+      size_t i;
+      for (i = 0; i < inserted->length; ++i) {
+        if (!itl_le_insert(le, inserted->chars[i])) break;
+      }
     }
     if (did_apply && itl_g_vi_last_change.did_enter_insert) {
       itl_g_edit_mode = TL_EDIT_MODE_VI_COMMAND;
@@ -19887,7 +19913,7 @@ itl_vi_visual_loop(itl_le_t *le, bool is_linewise, size_t anchor)
         itl_search_spans_clear();
         le->cursor_position = itl_le_line_start_at_index(le, top_line);
         itl_vi_operator_line(le, ITL_VI_OP_WRAP, 'q',
-                             bottom_line - top_line + 1);
+                             bottom_line - top_line + 1, true);
         itl_g_edit_mode               = TL_EDIT_MODE_VI_COMMAND;
         itl_g_tty_should_refresh_text = true;
         itl_vi_clamp_command_cursor(le);
@@ -19910,7 +19936,7 @@ itl_vi_visual_loop(itl_le_t *le, bool is_linewise, size_t anchor)
         size_t top_line     = itl_le_line_index_of(le, selection_start);
         size_t bottom_line  = itl_le_line_index_of(le, selection_end);
         le->cursor_position = itl_le_line_start_at_index(le, top_line);
-        itl_vi_operator_line(le, op, (int) byte, bottom_line - top_line + 1);
+        itl_vi_operator_line(le, op, (int) byte, bottom_line - top_line + 1, true);
 
         if (op != ITL_VI_OP_CHANGE) {
           itl_g_edit_mode = TL_EDIT_MODE_VI_COMMAND;
@@ -20487,7 +20513,8 @@ itl_emacs_multicursor_loop(itl_le_t *le, const itl_string_t *paste)
           line_start = itl_le_line_start_at_index(le, row);
           line_end   = itl_le_line_end_of(le, line_start);
           at         = line_start + column;
-          if (at > line_start && at <= line_end) {
+          if (at > line_end) at = line_end;
+          if (at > line_start) {
             itl_string_erase(le->line, at, 1, true);
           }
         }
@@ -20739,7 +20766,6 @@ itl_substitution_apply(const itl_le_t         *le,
 #endif
 
   text = (char *) itl_malloc(line->size + 1);
-  row  = (char *) itl_malloc(line->size + 1);
   out  = itl_char_buf_alloc();
   itl_string_to_cstr(line, text, line->size + 1);
   cursor_byte = itl_string_byte_offset(line, cursor);
@@ -20757,11 +20783,13 @@ itl_substitution_apply(const itl_le_t         *le,
   itl_char_buf_append_bytes(out, text, begin);
   for (row_start = begin;; row_start = row_end + 1) {
     size_t row_len, position = 0;
+    char   delimiter;
 
     for (row_end = row_start; row_end < end && text[row_end] != '\n'; ++row_end)
     {}
     row_len = row_end - row_start;
-    memcpy(row, text + row_start, row_len);
+    row = text + row_start;
+    delimiter = row[row_len];
     row[row_len] = '\0';
 
     while (position <= row_len) {
@@ -20777,14 +20805,13 @@ itl_substitution_apply(const itl_le_t         *le,
       itl_char_buf_append_bytes(out, row + position, match_start);
       itl_substitution_append(out, substitution, row + position, groups);
       match_count += 1;
+      position += match_end;
       if (match_end == match_start) {
-        /* An empty match keeps the next byte, so the scan advances. */
-        if (position + match_end < row_len) {
-          itl_char_buf_append_byte(out, (uint8_t) row[position + match_end]);
-        }
-        position += match_end + 1;
-      } else {
-        position += match_end;
+        size_t next = position;
+        if (position == row_len) break;
+        do { ++next; } while (next < row_len && (row[next] & 0xC0) == 0x80);
+        itl_char_buf_append_bytes(out, row + position, next - position);
+        position = next;
       }
       if (!substitution->is_global) {
         break;
@@ -20793,6 +20820,7 @@ itl_substitution_apply(const itl_le_t         *le,
     if (position < row_len) {
       itl_char_buf_append_bytes(out, row + position, row_len - position);
     }
+    row[row_len] = delimiter;
     if (row_end >= end) {
       break;
     }
@@ -20803,7 +20831,7 @@ itl_substitution_apply(const itl_le_t         *le,
   is_ok = match_count > 0 && out->size < le->out_size &&
           out->size <= itl_g_line_max;
   if (is_ok) {
-    itl_string_from_bytes(line, out->data, out->size);
+    is_ok = itl_string_from_bytes(line, out->data, out->size);
   }
 
 #if defined ITL_HAS_REGEX
@@ -20812,7 +20840,6 @@ itl_substitution_apply(const itl_le_t         *le,
   }
 #endif
   ITL_CHAR_BUF_FREE(out);
-  ITL_FREE(row);
   ITL_FREE(text);
 
   return is_ok;
@@ -21825,6 +21852,7 @@ itl_minibuffer_read(itl_le_t       *le,
       root_length    = 0;
       query_caret    = 0;
       has_overflowed = false;
+      if (itl_g_is_finding) itl_find_refresh(original, text);
       break;
 
     case TL_KEY_KILL_LINE_BEFORE:
@@ -21842,6 +21870,7 @@ itl_minibuffer_read(itl_le_t       *le,
       root_length    = 0;
       query_caret    = 0;
       has_overflowed = false;
+      if (itl_g_is_finding) itl_find_refresh(original, text);
       break;
 
     case TL_KEY_DELETE:
@@ -21852,6 +21881,7 @@ itl_minibuffer_read(itl_le_t       *le,
           ++end;
         memmove(text + query_caret, text + end, text_length - end + 1);
         text_length -= end - query_caret;
+        itl_minibuffer_shrink_root(text, &root_length, query_caret, end);
         has_overflowed      = false;
         should_gather_paths = true;
       }
@@ -22750,6 +22780,22 @@ itl_vi_join_lines(itl_le_t *le)
   itl_g_tty_should_refresh_text = true;
 }
 
+ITL_DEF size_t
+itl_vi_dispatch_count(void)
+{
+  size_t motion = ITL_MAX((size_t) 1, itl_g_vi_pending_count);
+  size_t op = ITL_MAX((size_t) 1, itl_g_vi_operator_count);
+  return op > ITL_STRING_MAX_LEN / motion ? ITL_STRING_MAX_LEN : op * motion;
+}
+
+ITL_DEF void
+itl_vi_hold_operator(itl_vi_operator_kind op)
+{
+  itl_g_vi_pending_operator = op;
+  itl_g_vi_operator_count = itl_g_vi_pending_count;
+  itl_g_vi_pending_count = 0;
+}
+
 ITL_DEF tl_status_code
 itl_vi_command_dispatch(itl_le_t *le, uint8_t byte, int key)
 {
@@ -22795,7 +22841,7 @@ itl_vi_command_dispatch(itl_le_t *le, uint8_t byte, int key)
       itl_vi_operator_kind op = itl_g_vi_pending_operator;
       size_t cursor_line      = itl_le_line_index_of(le, le->cursor_position);
       size_t total_lines      = itl_le_line_index_of(le, le->line->length) + 1;
-      size_t step = (itl_g_vi_pending_count == 0) ? 1 : itl_g_vi_pending_count;
+      size_t step = itl_vi_dispatch_count();
       int    doubled     = (op == ITL_VI_OP_DELETE)   ? 'd'
                            : (op == ITL_VI_OP_CHANGE) ? 'c'
                            : (op == ITL_VI_OP_WRAP)   ? 'q'
@@ -22815,7 +22861,7 @@ itl_vi_command_dispatch(itl_le_t *le, uint8_t byte, int key)
         size_t top_line     = ITL_MIN(target_line, cursor_line);
         size_t bottom_line  = ITL_MAX(target_line, cursor_line);
         le->cursor_position = itl_le_line_start_at_index(le, top_line);
-        itl_vi_operator_line(le, op, doubled, bottom_line - top_line + 1);
+        itl_vi_operator_line(le, op, doubled, bottom_line - top_line + 1, true);
       }
 
       itl_vi_reset_pending();
@@ -22901,7 +22947,7 @@ itl_vi_command_dispatch(itl_le_t *le, uint8_t byte, int key)
     return TL_SUCCESS;
   }
 
-  count = (itl_g_vi_pending_count == 0) ? 1 : itl_g_vi_pending_count;
+  count = itl_vi_dispatch_count();
 
   if (byte == '"') {
     uint8_t register_byte;
@@ -22921,7 +22967,7 @@ itl_vi_command_dispatch(itl_le_t *le, uint8_t byte, int key)
                                       (op == ITL_VI_OP_WRAP && byte == 'q');
 
     if (is_doubled) {
-      itl_vi_operator_line(le, op, (int) byte, count);
+      itl_vi_operator_line(le, op, (int) byte, count, true);
     } else {
       itl_utf8_t find_char = itl_vi_read_find_char(le, byte);
       itl_vi_operator_motion(le, op, (int) byte, find_char, count);
@@ -22935,9 +22981,9 @@ itl_vi_command_dispatch(itl_le_t *le, uint8_t byte, int key)
   }
 
   switch (byte) {
-  case 'd': itl_g_vi_pending_operator = ITL_VI_OP_DELETE; return TL_SUCCESS;
-  case 'c': itl_g_vi_pending_operator = ITL_VI_OP_CHANGE; return TL_SUCCESS;
-  case 'y': itl_g_vi_pending_operator = ITL_VI_OP_YANK; return TL_SUCCESS;
+  case 'd': itl_vi_hold_operator(ITL_VI_OP_DELETE); return TL_SUCCESS;
+  case 'c': itl_vi_hold_operator(ITL_VI_OP_CHANGE); return TL_SUCCESS;
+  case 'y': itl_vi_hold_operator(ITL_VI_OP_YANK); return TL_SUCCESS;
 
   case 'i': itl_vi_begin_insert(true, 'i'); break;
   case 'I': {
@@ -22967,7 +23013,9 @@ itl_vi_command_dispatch(itl_le_t *le, uint8_t byte, int key)
   case '{':
   case '}': itl_vi_move_paragraph(le, byte == '}'); break;
 
-  case 'S': itl_vi_operator_line(le, ITL_VI_OP_CHANGE, 'c', count); break;
+  case 'S':
+    itl_vi_operator_line(le, ITL_VI_OP_CHANGE, 'c', count, true);
+    break;
 
   case 'r': {
     uint8_t replace_byte;
@@ -23081,7 +23129,7 @@ itl_vi_command_dispatch(itl_le_t *le, uint8_t byte, int key)
     if (second_byte == 'g') {
       itl_vi_go_to_line(le, line);
     } else if (second_byte == 'q') {
-      itl_g_vi_pending_operator = ITL_VI_OP_WRAP;
+      itl_vi_hold_operator(ITL_VI_OP_WRAP);
       return TL_SUCCESS;
     } else if (second_byte == 27) {
       (void) itl_esc_parse(second_byte);
@@ -23465,12 +23513,11 @@ tl_get_character(char *char_buffer, size_t char_buffer_size, const char *prompt)
             "terminator.");
   TL_ASSERT(char_buffer != NULL);
 
-  itl_le_init(le, &itl_g_line_buffer, char_buffer, char_buffer_size, prompt);
-
   /* Clear leftover predefined input so a single character is read fresh. */
   if (itl_g_line_buffer.length != 0) {
     itl_string_clear(&itl_g_line_buffer);
   }
+  itl_le_init(le, &itl_g_line_buffer, char_buffer, char_buffer_size, prompt);
 
   itl_le_tty_refresh(le);
   ITL_TRY_READ_BYTE(&input_byte, return TL_ERROR);
@@ -23481,7 +23528,7 @@ tl_get_character(char *char_buffer, size_t char_buffer_size, const char *prompt)
     return TL_PRESSED_CONTROL_SEQUENCE;
   }
 
-  itl_le_insert(le, itl_utf8_parse(input_byte));
+  if (!itl_le_insert(le, itl_utf8_parse(input_byte))) return TL_ERROR_SIZE;
   itl_g_tty_should_refresh_text = true;
   itl_le_tty_refresh(le);
   ITL_TRY(itl_string_to_cstr(le->line, char_buffer, char_buffer_size) ==
@@ -23552,7 +23599,7 @@ TL_DEF size_t
 tl_utf8_strnlen(const char *utf8_str, size_t byte_count)
 {
   size_t len = 0;
-  while (*utf8_str != '\0' && byte_count-- > 0) {
+  while (byte_count > 0 && *utf8_str != '\0') {
     /* The byte is read as unsigned before the mask, since a signed char sign
        extends a continuation byte such as 0x8E and a codegen that keeps the
        comparison narrow then misreads it as a lead byte, which miscounts a
@@ -23561,6 +23608,7 @@ tl_utf8_strnlen(const char *utf8_str, size_t byte_count)
       len += 1;
     }
     utf8_str += 1;
+    byte_count -= 1;
   }
   return len;
 }

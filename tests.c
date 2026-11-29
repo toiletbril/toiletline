@@ -1,6 +1,14 @@
 #define ITL_TTY_IS_TTY() (1)
 #define TL_CTRL_Z_UNDO
 #define ITL_MENU_DEBOUNCE_MS 40
+#if !defined _WIN32
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#include <unistd.h>
+static ssize_t test_write_chunk(int fd, const void *data, size_t size);
+#define write test_write_chunk
+#endif
 #define TOILETLINE_IMPLEMENTATION
 #include "toiletline.h"
 
@@ -9,6 +17,22 @@
 #if defined ITL_POSIX
 #include <pthread.h>
 #include <sys/wait.h>
+#endif
+
+#if defined ITL_POSIX
+#undef write
+static int test_chunk_fd = -1;
+static size_t test_chunk_calls;
+
+static ssize_t
+test_write_chunk(int fd, const void *data, size_t size)
+{
+  if (fd == test_chunk_fd) {
+    size = ITL_MIN(size, (size_t) 5);
+    ++test_chunk_calls;
+  }
+  return write(fd, data, size);
+}
 #endif
 
 #define BUFFER_SIZE 128
@@ -450,6 +474,14 @@ test_string_to_cstr_limits(void)
     return false;
   }
 
+  for (size_t n = str->size; n <= str->size + 1; ++n) {
+    char *acquired = itl_string_acquire_cstr(str, exact, n);
+    bool ok = acquired != NULL && strcmp(acquired, "h\xc3\xa9") == 0 &&
+              (acquired == exact) == (n == str->size + 1);
+    itl_string_release_cstr(acquired, exact);
+    if (!ok) { ITL_STRING_FREE(str); return false; }
+  }
+
   empty[0] = 'Z';
 
   if (itl_string_to_cstr(str, empty, 0) != TL_ERROR_SIZE || empty[0] != 'Z') {
@@ -530,9 +562,20 @@ static bool
 test_parse_size(void)
 {
   size_t     i, diff, offset, result = 0;
-  const char test_string[] = "123;7788a88891231231hello!";
-
-  const size_t should_be[] = {123, 7788, 88891231231, 0};
+  const char test_string[] = "123;7788a"
+#if SIZE_MAX > UINT32_MAX
+                             "88891231231"
+#else
+                             "88891"
+#endif
+                             "hello!";
+  const size_t should_be[] = {123, 7788,
+#if SIZE_MAX > UINT32_MAX
+                              88891231231ULL,
+#else
+                              88891,
+#endif
+                              0};
 
   for (i = 0, offset = 0; i < countof(should_be); ++i) {
     diff = itl_parse_size(test_string + offset, &result);
@@ -556,6 +599,9 @@ test_utf8_strlen(void)
   const char  *input[] = {"привет", "world", "你好世界", "hel№lo"};
   const size_t should_be[] = {6, 5, 4, 6};
   const size_t should_be_chopped[] = {2, 3, 1, 3};
+  const char bounded[] = {'x', (char) 0xc3, (char) 0xa9};
+  if (tl_utf8_strnlen(bounded, sizeof(bounded)) != 2 ||
+      tl_utf8_strnlen(bounded + sizeof(bounded), 0) != 0) return false;
 
   for (i = 0; i < countof(should_be); ++i) {
     size_t length = tl_utf8_strlen(input[i]);
@@ -1128,13 +1174,13 @@ test_history_unterminated_line(void)
     itl_g_is_active = false;
     return false;
   }
-  fputs("ls", f);
+  fputs("ls\\", f);
   fclose(f);
 
   tl_history_load(path);
   hist_append_cstr("pwd");
-  if (itl_g_history_total_count != 2 ||
-      itl_g_last_history_event_number != 2)
+  if (itl_g_history_total_count != 2 || itl_g_last_history_event_number != 2 ||
+      !hist_entry_is(0, "ls\\") || !hist_entry_is(1, "pwd"))
   {
     TEST_PRINTF("unterminated append total %zu and last %zu\n",
                 itl_g_history_total_count,
@@ -1147,7 +1193,7 @@ test_history_unterminated_line(void)
     TEST_PRINTF("expected 2 entries, got %zu\n", itl_g_history_count);
     ok = false;
   }
-  if (ok && (!hist_entry_is(0, "ls") || !hist_entry_is(1, "pwd"))) {
+  if (ok && (!hist_entry_is(0, "ls\\") || !hist_entry_is(1, "pwd"))) {
     TEST_PRINTF("append glued onto the unterminated line\n");
     ok = false;
   }
@@ -2374,6 +2420,13 @@ test_kill_ring_appends_yanks_and_cycles(void)
   itl_le_key_handle(&le, TL_KEY_YANK);
   ok &= test_line_is(line, "a ", "alt-d then yank");
 
+  ITL_STRING_FROM_CSTR(line, "/tmp");
+  le.cursor_position = line->length;
+  itl_le_key_handle(&le, TL_KEY_BACKSPACE | TL_MOD_CTRL);
+  ok &= test_line_is(line, "/", "ctrl-w preserves delimiter");
+  itl_le_key_handle(&le, TL_KEY_YANK);
+  ok &= test_line_is(line, "/tmp", "yank after ctrl-w");
+
   ITL_STRING_FREE(line);
   itl_kill_ring_free();
   return ok;
@@ -2458,7 +2511,7 @@ test_vi_dot_skips_a_yank(void)
   itl_vi_operator_motion(&le, ITL_VI_OP_DELETE, 'w', none, 1);
   ok &= test_line_is(line, "two three four", "dw");
   itl_vi_operator_motion(&le, ITL_VI_OP_YANK, 'w', none, 1);
-  itl_vi_operator_line(&le, ITL_VI_OP_YANK, 'y', 1);
+  itl_vi_operator_line(&le, ITL_VI_OP_YANK, 'y', 1, true);
   le.cursor_position = 0;
   ok &= itl_vi_repeat_last_change(&le) == TL_SUCCESS;
   ok &= test_line_is(line, "three four", "dot after yw and yy repeats dw");
@@ -3285,15 +3338,15 @@ test_ctrl_i_stays_apart_from_tab(void)
   bool               ok = true;
 
   itl_g_should_keep_ctrl_i = false;
-  if (!test_read_terminal_bytes("\x1b[105;5u", 9, true, &reading) ||
-      reading.key != TL_KEY_TAB)
+  if (!test_read_terminal_bytes("\x1b[105;5u", sizeof("\x1b[105;5u") - 1, true, &reading) ||
+      !reading.was_drained || reading.key != TL_KEY_TAB)
   {
     TEST_PRINTF("ctrl-i: key %d, want TAB\n", reading.key);
     ok = false;
   }
   itl_g_should_keep_ctrl_i = true;
-  if (!test_read_terminal_bytes("\x1b[105;5u", 9, true, &reading) ||
-      reading.key != TL_KEY_HOVER)
+  if (!test_read_terminal_bytes("\x1b[105;5u", sizeof("\x1b[105;5u") - 1, true, &reading) ||
+      !reading.was_drained || reading.key != TL_KEY_HOVER)
   {
     TEST_PRINTF("kept ctrl-i: key %d, want HOVER\n", reading.key);
     ok = false;
@@ -3494,31 +3547,32 @@ test_extended_keys_map_signal_keys(void)
   test_key_reading_t reading;
   bool               ok = true;
 
-  ok &= test_read_terminal_bytes("\x1b[99;5u", 8, true, &reading) &&
-        reading.key == TL_KEY_INTERRUPT;
-  ok &= test_read_terminal_bytes("\x1b[100;5u", 9, true, &reading) &&
-        reading.key == TL_KEY_EOF;
-  ok &= test_read_terminal_bytes("\x1b[27;5;99~", 11, true, &reading) &&
-        reading.key == TL_KEY_INTERRUPT;
-  ok &= test_read_terminal_bytes("\x1b[122;5u", 9, true, &reading) &&
-        reading.key == TL_KEY_UNDO;
-  ok &= test_read_terminal_bytes("\x1b[122;6u", 9, true, &reading) &&
-        reading.key == TL_KEY_REDO;
-  ok &= test_read_terminal_bytes("\x1b[45;6u", 8, true, &reading) &&
-        reading.key == TL_KEY_UNDO;
-  ok &= test_read_terminal_bytes("\x1b[54;6u", 8, true, &reading) &&
-        reading.key == TL_KEY_REDO;
-  ok &= test_read_terminal_bytes("\x1b[32;5u", 8, true, &reading) &&
-        reading.key == TL_KEY_TAB;
-  ok &= test_read_terminal_bytes("\x1b[13;3u", 8, true, &reading) &&
-        reading.key == (TL_KEY_ENTER | TL_MOD_ALT);
-  ok &= test_read_terminal_bytes("\x1b[27u", 5, true, &reading) &&
-        reading.key == TL_KEY_UNKN && reading.was_drained;
+  ok &= test_read_terminal_bytes("\x1b[99;5u", sizeof("\x1b[99;5u") - 1, true, &reading) &&
+        reading.was_drained && reading.key == TL_KEY_INTERRUPT;
+  ok &= test_read_terminal_bytes("\x1b[100;5u", sizeof("\x1b[100;5u") - 1, true, &reading) &&
+        reading.was_drained && reading.key == TL_KEY_EOF;
+  ok &= test_read_terminal_bytes("\x1b[27;5;99~", sizeof("\x1b[27;5;99~") - 1, true, &reading) &&
+        reading.was_drained && reading.key == TL_KEY_INTERRUPT;
+  ok &= test_read_terminal_bytes("\x1b[122;5u", sizeof("\x1b[122;5u") - 1, true, &reading) &&
+        reading.was_drained && reading.key == TL_KEY_UNDO;
+  ok &= test_read_terminal_bytes("\x1b[122;6u", sizeof("\x1b[122;6u") - 1, true, &reading) &&
+        reading.was_drained && reading.key == TL_KEY_REDO;
+  ok &= test_read_terminal_bytes("\x1b[45;6u", sizeof("\x1b[45;6u") - 1, true, &reading) &&
+        reading.was_drained && reading.key == TL_KEY_UNDO;
+  ok &= test_read_terminal_bytes("\x1b[54;6u", sizeof("\x1b[54;6u") - 1, true, &reading) &&
+        reading.was_drained && reading.key == TL_KEY_REDO;
+  ok &= test_read_terminal_bytes("\x1b[32;5u", sizeof("\x1b[32;5u") - 1, true, &reading) &&
+        reading.was_drained && reading.key == TL_KEY_TAB;
+  ok &= test_read_terminal_bytes("\x1b[13;3u", sizeof("\x1b[13;3u") - 1, true, &reading) &&
+        reading.was_drained && reading.key == (TL_KEY_ENTER | TL_MOD_ALT);
+  ok &= test_read_terminal_bytes("\x1b[27u", sizeof("\x1b[27u") - 1, true, &reading) &&
+        reading.was_drained && reading.key == TL_KEY_UNKN;
 
   /* A paste body is text, so a key form inside it stays as it was sent. */
   itl_g_is_reading_paste = true;
-  ok &= test_read_terminal_bytes("\x1b[99;5u", 8, false, &reading) &&
-        reading.size == 8 && memcmp(reading.bytes, "\x1b[99;5u", 8) == 0;
+  ok &= test_read_terminal_bytes("\x1b[99;5u", sizeof("\x1b[99;5u") - 1, false, &reading) &&
+        reading.was_drained && reading.size == 7 &&
+        memcmp(reading.bytes, "\x1b[99;5u", reading.size) == 0;
   itl_g_is_reading_paste = false;
 
   if (!ok) {
@@ -3691,7 +3745,7 @@ test_raw_mode_keeps_signal_keys(void)
 {
   static const char expected[] =
       "\x1b[?2004h" ITL_EXTENDED_KEYS_ON ITL_EXTENDED_KEYS_OFF
-      "\x1b[?2004l\x1b[?2004h" ITL_EXTENDED_KEYS_ON
+      "\x1b[?2004l\x1b[?2004h\x1b[?2004l\x1b[?2004l" ITL_EXTENDED_KEYS_ON
       "\x1b[?2004l" ITL_EXTENDED_KEYS_OFF;
   struct termios        saved_mode = itl_g_original_tty_mode;
   struct termios        term;
@@ -3733,7 +3787,11 @@ test_raw_mode_keeps_signal_keys(void)
   ok &= tcgetattr(STDIN_FILENO, &term) == 0 &&
         (term.c_lflag & (tcflag_t) ISIG) != 0 &&
         (term.c_lflag & (tcflag_t) ICANON) == 0;
+  tl_restore_terminal_for_exit();
+  tl_set_extended_keys(0);
   ok &= tl_set_signal_keys(0) == TL_SUCCESS;
+  tl_restore_terminal_for_exit();
+  tl_set_extended_keys(1);
   tl_restore_terminal_for_exit();
   ok &= itl_g_entered_raw_mode;
   ok &= tcgetattr(STDIN_FILENO, &term) == 0 &&
@@ -3785,6 +3843,14 @@ test_prefix_history_search_walks_matches(void)
   if (!hist_append_cstr("ls -l")) ok = false;
   if (!hist_append_cstr("git commit")) ok = false;
   if (!hist_append_cstr("echo hi")) ok = false;
+  ITL_STRING_FROM_CSTR(line, "draft!!");
+  itl_le_init(&le, line, out_buffer, sizeof(out_buffer), "");
+  ok &= itl_le_insert(&le, itl_utf8_parse('!')) && itl_undo_pop(&le);
+  itl_g_history_get_prev(&le);
+  ok &= !itl_redo(&le) && test_line_is(line, "echo hi", "redo after recall");
+  itl_g_history_get_next(&le);
+  ok &= !itl_redo(&le) && test_line_is(line, "draft!!", "redo after draft restore");
+
   tl_set_history_prefix_search(1);
 
   ITL_STRING_FROM_CSTR(line, "git");
@@ -5491,6 +5557,15 @@ test_menu_cells(void)
     goto failed;
   }
 
+  b->size = 0;
+  itl_menu_append_colored_cell(b, TEST_FAMILY, 2, NULL, 0, false);
+  if (b->size != strlen(TEST_FAMILY) || memcmp(b->data, TEST_FAMILY, b->size))
+    goto failed;
+
+  b->size = 0;
+  itl_menu_append_elided(b, "abcdef", 6, 6);
+  if (b->size != 6 || memcmp(b->data, "abcdef", 6)) goto failed;
+
   b->size        = 0;
   spans[0].start = 1;
   spans[0].end   = 3;
@@ -5764,65 +5839,25 @@ test_merge_visual_spans(void)
 static bool
 test_write_all_resumes_a_partial_write(void)
 {
-  const size_t span_length = (size_t) 1 << 20;
-  char        *data;
-  int          pipe_fds[2];
-  pid_t        child;
-  size_t       written;
-  int          child_status = 0;
-  bool         ok;
-
-  data = (char *) malloc(span_length);
-
-  if (data == NULL) {
-    TEST_PRINTF("could not allocate %zu bytes\n", span_length);
-    return false;
+  static const char data[] = "run one, run two, done.";
+  char received[sizeof(data)];
+  size_t size = 0;
+  int fds[2];
+  if (pipe(fds) != 0) return false;
+  test_chunk_fd = fds[1];
+  test_chunk_calls = 0;
+  size_t written = itl_write_all(fds[1], data, sizeof(data) - 1);
+  test_chunk_fd = -1;
+  close(fds[1]);
+  while (size < sizeof(received)) {
+    ssize_t n = read(fds[0], received + size, sizeof(received) - size);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    size += (size_t) n;
   }
-
-  memset(data, 'x', span_length);
-
-  if (pipe(pipe_fds) != 0) {
-    TEST_PRINTF("could not create a pipe\n");
-    free(data);
-    return false;
-  }
-
-  child = fork();
-
-  if (child < 0) {
-    TEST_PRINTF("could not fork a reader\n");
-    close(pipe_fds[0]);
-    close(pipe_fds[1]);
-    free(data);
-    return false;
-  }
-
-  if (child == 0) {
-    char sink[4096];
-
-    close(pipe_fds[1]);
-
-    while (read(pipe_fds[0], sink, sizeof(sink)) > 0) {
-      continue;
-    }
-
-    close(pipe_fds[0]);
-    _exit(0);
-  }
-
-  close(pipe_fds[0]);
-  written = itl_write_all(pipe_fds[1], data, span_length);
-  close(pipe_fds[1]);
-  waitpid(child, &child_status, 0);
-  free(data);
-
-  ok = written == span_length;
-
-  if (!ok) {
-    TEST_PRINTF("wrote %zu of %zu bytes\n", written, span_length);
-  }
-
-  return ok;
+  close(fds[0]);
+  return written == sizeof(data) - 1 && test_chunk_calls > 1 &&
+         size == written && memcmp(received, data, size) == 0;
 }
 
 static volatile sig_atomic_t test_alarm_fired;
@@ -6035,6 +6070,7 @@ test_pending_idle_callback(const char *buffer, size_t cursor)
   (void) buffer;
   (void) cursor;
   test_pending_idle_calls += 1;
+  if (test_pending_idle_calls == 1) itl_g_tty_changed_size = 1;
 
   return test_pending_idle_calls >= 2 ? TL_IDLE_REFRESH : TL_IDLE_AGAIN;
 }
@@ -6269,7 +6305,7 @@ test_ghost_history_corrects_case(void)
   remove(path);
   tl_history_load(path);
 
-  if (!hist_append_cstr("Tailscale Status --Json")) ok = false;
+  if (!hist_append_cstr("Tailscale Status --Json\nnext command")) ok = false;
 
   ITL_STRING_FROM_CSTR(line, "tail");
   itl_le_init(&le, line, out_buffer, sizeof(out_buffer), "");
@@ -7438,6 +7474,7 @@ test_loading_frame_drains_before_gather(void)
   return ok;
 }
 
+#endif
 static bool
 test_empty_prompt_drops_the_indents(void)
 {
@@ -7470,6 +7507,7 @@ test_empty_prompt_drops_the_indents(void)
   return ok;
 }
 
+#if defined ITL_POSIX && !defined NDEBUG
 static bool
 test_menu_rows_start_under_the_token(void)
 {
@@ -8038,6 +8076,7 @@ test_hint_rows_are(const char *expected,
   return true;
 }
 
+#if defined ITL_POSIX
 static bool
 test_paste_line_breaks(void)
 {
@@ -8079,6 +8118,7 @@ cleanup:
   return ok;
 }
 
+#endif
 static bool
 test_substitute_is(const char *before,
                    size_t      cursor,
@@ -8134,6 +8174,10 @@ test_vi_ex_substitute(void)
                            "groups");
   ok &= test_substitute_is("cat x", 0, "s/x/[&]/", 1, "cat [x]", "whole match");
   ok &= test_substitute_is("abc", 0, "s/^/> /", 1, "> abc", "line start");
+#if defined ITL_HAS_REGEX
+  ok &= test_substitute_is("\xc3\xa9", 0, "s/x*/-/g", 1,
+                           "-\xc3\xa9-", "empty matches around a character");
+#endif
   ok &= test_substitute_is("abc", 0, "s/[/x/", 0, "abc", "bad pattern");
   ok &= test_substitute_is("a a", 0, "s/a/b/g", 1, "b b", "remembered");
   ok &= test_substitute_is("a a", 0, "&", 1, "b a", "repeat without g");
@@ -8623,6 +8667,41 @@ test_vi_counted_j(void)
     printf("2j left the cursor at %zu with the count %zu\n", le.cursor_position,
            itl_g_vi_pending_count);
   }
+  static const struct { const char *keys; size_t start; const char *expected; } cases[] = {
+      {"2d3w", 0, "g h"}, {"2d0", 4, "c d e f g h"},
+      {"2dw", 0, "c d e f g h"}, {"d3w", 0, "d e f g h"}};
+  for (size_t i = 0; i < countof(cases); ++i) {
+    ITL_STRING_FROM_CSTR(line, "a b c d e f g h");
+    le.cursor_position = cases[i].start;
+    for (const char *key = cases[i].keys; *key; ++key)
+      itl_vi_command_dispatch(&le, (uint8_t) *key, TL_KEY_CHAR);
+    ok &= test_line_is(line, cases[i].expected, cases[i].keys);
+  }
+  ITL_STRING_FROM_CSTR(line, "a\nb\nc");
+  le.cursor_position = 0;
+  itl_vi_command_dispatch(&le, 'c', TL_KEY_CHAR);
+  itl_vi_command_dispatch(&le, 'c', TL_KEY_CHAR);
+  itl_le_insert(&le, itl_utf8_parse('x'));
+  itl_g_vi_is_recording_insert = false;
+  itl_g_edit_mode = TL_EDIT_MODE_VI_COMMAND;
+  for (size_t i = 1; i <= 2; ++i) {
+    le.cursor_position = itl_le_line_start_at_index(&le, i);
+    itl_vi_command_dispatch(&le, '.', TL_KEY_CHAR);
+  }
+  ok &= test_line_is(line, "x\nx\nx", "repeated linewise change");
+
+  for (size_t i = 0; i < 2; ++i) {
+    ITL_STRING_FROM_CSTR(line, "a\nb");
+    le.cursor_position = 0;
+    le.history_selected_index = 0;
+    itl_g_confirm_key = 0;
+    if (i == 0) itl_vi_do_replace(&le, itl_utf8_parse('x'), 1);
+    else itl_vi_do_tilde(&le, 1);
+    ok &= itl_le_key_handle(&le, TL_KEY_ENTER) == TL_SUCCESS;
+    ok &= test_line_is(line, i == 0 ? "x\nb" : "A\nb", "edited recall keeps editing");
+  }
+  itl_g_confirm_key = 0;
+  itl_g_editor_message[0] = '\0';
   itl_g_edit_mode = TL_EDIT_MODE_EMACS;
   ITL_STRING_FREE(line);
 
@@ -9483,6 +9562,8 @@ test_hint_is(const char *expected, size_t cols, const char *step)
   return test_hint_rows_are(expected, cols, 24, step);
 }
 
+#endif
+
 static const char *test_saved_text = NULL;
 
 static int
@@ -9522,12 +9603,14 @@ test_save_keeps_editing(void)
   return ok;
 }
 
+#if defined ITL_POSIX && !defined NDEBUG
 static void
 test_prefix_reset(void)
 {
   itl_g_prefix_kind         = ITL_PREFIX_NONE;
   itl_g_prefix_key          = 0;
   itl_g_vi_pending_operator = ITL_VI_OP_NONE;
+  itl_g_vi_operator_count   = 0;
   itl_g_vi_pending_count    = 0;
   itl_g_vi_pending_register = 0;
   itl_g_edit_mode           = TL_EDIT_MODE_EMACS;
@@ -9554,7 +9637,7 @@ test_prefix_hint_lists_the_waiting_keys(void)
   tl_set_save_callback(test_save_callback);
   ok &= test_hint_is("  pressed ctrl-x\n  ctrl-e to edit in $VISUAL, ctrl-u "
                      "to undo, z to repeat the last M-x command, s or ctrl-s "
-                     "to save, ctrl-c to leave, i to show the hint",
+                     "to save, ctrl-c to leave",
                      200, "ctrl-x with a save callback");
   tl_set_save_callback(NULL);
   ok &= test_hint_is("  pressed ctrl-x\n  ctrl-e to edit in\n"
@@ -9569,7 +9652,7 @@ test_prefix_hint_lists_the_waiting_keys(void)
   ok &= test_hint_is("  usage", 200, "vi state outside normal mode");
 
   itl_g_edit_mode           = TL_EDIT_MODE_VI_COMMAND;
-  itl_g_vi_pending_count    = 2;
+  itl_g_vi_operator_count   = 2;
   itl_g_vi_pending_register = 'a';
   ok &= test_hint_is("  pressed \"a2d\n  waiting for a motion such as w, b, "
                      "e, $, 0, ^, f, t, F, T, h, l, j, k, W, B, E, d again to "
@@ -10421,6 +10504,14 @@ test_transient_prompt_redraws_the_submitted_line(void)
 
   test_right_prompt_prepare_frame(&le, line, out_buffer, sizeof(out_buffer),
                                   "ab\ncd", 40);
+  le.prompt = "top\n0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  le.prompt_size = strlen(le.prompt);
+  le.prompt_width = itl_prompt_last_row_width(le.prompt, &le.prompt_rows);
+  le.cursor_position = 0;
+  test_frame_capture_refresh(&le);
+  bool clipped_last_row = test_frame_capture_has("top\n...xyzABCDEFGHIJKLMNOPQRSTUVWXYZ") &&
+                          itl_g_le_prev_cursor_col == 32;
+  le.cursor_position = line->length;
   le.prompt             = "top\n> ";
   le.prompt_size        = strlen(le.prompt);
   le.prompt_width       = itl_prompt_last_row_width(le.prompt, &le.prompt_rows);
@@ -10436,7 +10527,7 @@ test_transient_prompt_redraws_the_submitted_line(void)
   was_block_erased = test_frame_capture_has("\x1b[2A\x1b[1G\x1b[0J");
   was_line_redrawn =
       test_frame_capture_has("$ ab") && itl_g_le_prev_total_rows == 2;
-  were_rows_dropped = test_frame_capture_has(TEST_RIGHT_PROMPT) &&
+  were_rows_dropped = clipped_last_row && test_frame_capture_has(TEST_RIGHT_PROMPT) &&
                       !test_frame_capture_has("top") &&
                       !test_frame_capture_has(HINT);
 
@@ -10904,7 +10995,9 @@ static test_case_t test_cases[] = {
     DEFINE_TEST_CASE(test_menu_cells),
     DEFINE_TEST_CASE(test_menu_row_colors_directories),
     DEFINE_TEST_CASE(test_history_menu_multiline_display),
+#if defined ITL_POSIX && !defined NDEBUG
     DEFINE_TEST_CASE(test_history_menu_uses_cramped_viewport),
+#endif
     DEFINE_TEST_CASE(test_merge_visual_spans),
 #if defined ITL_POSIX
     DEFINE_TEST_CASE(test_menu_keys_reuse_gathered_list),
@@ -10991,7 +11084,9 @@ static test_case_t test_cases[] = {
     DEFINE_TEST_CASE(test_line_render_shows_control_bytes),
 #endif
     DEFINE_TEST_CASE(test_hint_row_is_cut_to_the_width),
+#if defined ITL_POSIX
     DEFINE_TEST_CASE(test_paste_line_breaks),
+#endif
     DEFINE_TEST_CASE(test_vi_ex_substitute),
     DEFINE_TEST_CASE(test_emacs_commands),
 #if defined ITL_POSIX && !defined NDEBUG
