@@ -9688,15 +9688,16 @@ itl_le_tty_refresh_frame(itl_le_t *le)
       /* A prompt at or past the terminal width renders as the ellipsis
          marker and its tail, the same cut the indent math uses, so the
          render and the cursor accounting agree. */
-      size_t rendered_prompt_width;
       size_t prompt_cut = itl_prompt_render_cut(
-          le->prompt, le->prompt_width, tty_cols, &rendered_prompt_width);
+          le->prompt, le->prompt_width, tty_cols, &col);
       if (prompt_cut == 0) {
         itl_char_buf_append_cstr(b, le->prompt);
-      } else if (rendered_prompt_width > 0) {
+      } else if (col > 0) {
         itl_char_buf_append_cstr(b, ITL_PROMPT_ELLIPSIS);
         itl_char_buf_append_cstr(b, le->prompt + prompt_cut);
       }
+    } else {
+      col = itl_le_prompt_indent(le, cols);
     }
 
     /* Emit the buffer, reproducing the metrics column accounting so our own
@@ -9710,7 +9711,6 @@ itl_le_tty_refresh_frame(itl_le_t *le)
     bool        suppress_pad = itl_g_edit_mode == TL_EDIT_MODE_VI_VISUAL;
     /* Where the first input row ends. A row that wrapped fills the width. */
     size_t first_row_end_col = cols;
-    col                      = itl_le_prompt_indent(le, cols);
     row                      = le->prompt_rows;
     /* The flash repaints the whole line in one tone. It opens that SGR once and
        the loop below skips the per-span color. */
@@ -16717,7 +16717,7 @@ itl_le_begin_edit(itl_le_t *le)
 ITL_DEF void
 itl_le_replace_inserted(itl_le_t *le, const itl_string_t *text)
 {
-  size_t i;
+  itl_string_t prefix = *text;
 
   if (itl_g_le_inserted_start > le->line->length) {
     itl_g_le_inserted_start = le->line->length;
@@ -16729,16 +16729,24 @@ itl_le_replace_inserted(itl_le_t *le, const itl_string_t *text)
   itl_string_erase(le->line, itl_g_le_inserted_start, itl_g_le_inserted_length,
                    false);
   le->cursor_position      = itl_g_le_inserted_start;
-  itl_g_le_inserted_length = 0;
 
-  for (i = 0; i < text->length; ++i) {
-    if (le->line->size + text->chars[i].size >= le->out_size) {
-      break;
+  if (le->line->size >= le->out_size) {
+    prefix.length = 0;
+  } else if (prefix.size >= le->out_size - le->line->size) {
+    size_t available = le->out_size - le->line->size - 1;
+    prefix.size = 0;
+    for (prefix.length = 0; prefix.length < text->length; ++prefix.length) {
+      size_t size = text->chars[prefix.length].size;
+      if (size > available - prefix.size) break;
+      prefix.size += size;
     }
-    itl_string_insert(le->line, le->cursor_position, text->chars[i]);
-    le->cursor_position += 1;
-    itl_g_le_inserted_length += 1;
   }
+
+  if (prefix.length != 0) {
+    itl_undo_splice(le->line, le->cursor_position, 0, &prefix);
+    le->cursor_position += prefix.length;
+  }
+  itl_g_le_inserted_length = prefix.length;
 }
 
 ITL_DEF void

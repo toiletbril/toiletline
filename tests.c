@@ -2991,6 +2991,20 @@ test_last_argument_walks_history(void)
   itl_le_key_handle(&le, TL_KEY_LAST_ARGUMENT);
   ok &= test_line_is(line, "\"x y\"vim \"x y\"", "alt-. after a motion");
 
+  if (!hist_append_cstr("echo q")) ok = false;
+  if (!hist_append_cstr("echo \xc3\xa9\xc3\xa9")) ok = false;
+  ITL_STRING_FROM_CSTR(line, "abXYZ");
+  itl_le_init(&le, line, out_buffer, 9, "");
+  le.cursor_position = 2;
+  itl_g_le_action = ITL_LE_ACTION_NONE;
+  itl_le_key_handle(&le, TL_KEY_LAST_ARGUMENT);
+  ok &= test_line_is(line, "ab\xc3\xa9XYZ", "truncated multibyte alt-.");
+  ok &= le.cursor_position == 3;
+  itl_le_key_handle(&le, TL_KEY_LAST_ARGUMENT);
+  ok &= test_line_is(line, "abqXYZ", "replace truncated alt-.");
+  itl_le_key_handle(&le, TL_KEY_UNDO);
+  ok &= test_line_is(line, "abXYZ", "undo truncated alt-.");
+
   ITL_STRING_FREE(line);
   remove(path);
   itl_g_history_free();
