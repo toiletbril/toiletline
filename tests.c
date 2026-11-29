@@ -8278,8 +8278,8 @@ complete_command_path(const char *text, tl_completion *out)
 {
   static const char *const paths[]           = {"dir/a file", "dir/a;file"};
   static const char *const directory_paths[] = {"dir/"};
-  static char              oversized[ITL_STRING_MAX_LEN + 2];
-  static const char       *oversized_paths[] = {oversized};
+  static char              long_path[ITL_STRING_MAX_LEN + 2];
+  static const char *const long_paths[] = {long_path};
 
   memset(out, 0, sizeof(*out));
   if (strcmp(text, "only") == 0) {
@@ -8288,11 +8288,14 @@ complete_command_path(const char *text, tl_completion *out)
 
     return 1;
   }
-  if (strcmp(text, "oversized") == 0) {
-    memset(oversized, 'x', sizeof(oversized) - 1);
-    oversized[sizeof(oversized) - 1] = '\0';
-    out->candidates                  = oversized_paths;
-    out->count                       = 1;
+  if (strcmp(text, "oversized") == 0 || strcmp(text, "full") == 0) {
+    size_t length = strcmp(text, "full") == 0 ? ITL_STRING_MAX_LEN
+                                              : ITL_STRING_MAX_LEN + 1;
+
+    memset(long_path, 'x', length);
+    long_path[length] = '\0';
+    out->candidates   = long_paths;
+    out->count        = 1;
 
     return 1;
   }
@@ -8432,6 +8435,9 @@ test_emacs_line_and_file_commands(void)
         {"find-file\rdir/\t\x7f\t\r",   "dir/a"     },
         {"find-file\rdir/\t\x15"
          "dir/\t\r",           "dir/a"     },
+        {"find-file\rfull\t\x01\x0bX\r", "X"},
+        {"find-file\ronly\rab\x1b[D\x15X\r", "dir/Xb"},
+        {"find-file\ronly\r\x1b[D\x15X\r", "dirX/"},
         {"find-file\rdir/\t\t\x1b[Z\r", "dir/a;file"}
     };
 

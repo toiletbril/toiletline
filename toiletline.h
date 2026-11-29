@@ -21617,6 +21617,9 @@ itl_minibuffer_read(itl_le_t       *le,
     key      = itl_esc_parse(byte);
     key_kind = key & TL_MASK_KEY;
     if (itl_g_minibuffer_completes_paths) {
+      if (key_kind == TL_KEY_KILL_LINE_BEFORE && query_caret <= root_length) {
+        continue;
+      }
       if (key == TL_KEY_HOME || key == TL_KEY_END) {
         query_caret = key == TL_KEY_HOME ? root_length : text_length;
         continue;
@@ -21802,9 +21805,8 @@ itl_minibuffer_read(itl_le_t       *le,
 
     case TL_KEY_KILL_LINE:
       if (itl_g_minibuffer_completes_paths) {
-        memmove(text + query_caret, text + text_length,
-                text_length - query_caret + 1);
-        text_length = query_caret;
+        text[query_caret] = '\0';
+        text_length       = query_caret;
         if (query_caret < root_length) root_length = query_caret;
         has_overflowed      = false;
         should_gather_paths = true;
