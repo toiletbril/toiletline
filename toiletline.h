@@ -6995,6 +6995,7 @@ ITL_DEF void
 itl_le_invalidate_prev_frame(void)
 {
   itl_g_row_cache_count               = 0;
+  itl_g_row_cache_flush_count         = itl_g_flush_count - 1;
   itl_g_le_prev_total_rows            = 1;
   itl_g_le_prev_cursor_row            = 1;
   itl_g_le_prev_cursor_col            = 0;
@@ -9155,6 +9156,16 @@ itl_picker_footer_rows(size_t tty_rows)
                  tty_rows > input_rows ? tty_rows - input_rows : 0);
 }
 
+ITL_DEF void
+itl_picker_move_to_cell(itl_char_buf_t *b, size_t row, size_t column)
+{
+  itl_char_buf_append_cstr(b, "\x1b[");
+  itl_char_buf_append_size_t(b, row);
+  itl_char_buf_append_byte(b, ';');
+  itl_char_buf_append_size_t(b, column);
+  itl_char_buf_append_byte(b, 'H');
+}
+
 /* The footer rows the composed hint wants on a terminal of cols columns: its
    header row and each body row as wrapped, within the footer limits. The
    status keeps the fewest rows. */
@@ -9485,7 +9496,8 @@ itl_le_tty_refresh_frame(itl_le_t *le)
     have_cur_render             = itl_le_serialize_line(le);
     itl_cur_render              = itl_g_serialized_line;
     itl_g_serialized_line_ready = false;
-    if (itl_g_menu_search_input || itl_g_minibuffer_paths != NULL) {
+    if (itl_g_menu_search_input ||
+        (itl_g_minibuffer_paths != NULL && itl_g_picker_footer_query == NULL)) {
       size_t start = itl_g_minibuffer_paths != NULL ? itl_g_picker_color_start
                                                     : itl_g_menu_search_start;
       size_t end   = itl_g_minibuffer_paths != NULL ? itl_g_picker_color_end
@@ -9626,6 +9638,7 @@ itl_le_tty_refresh_frame(itl_le_t *le)
       itl_g_tty_plain_append_pending = false;
       ITL_CHAR_BUF_DUMP(fb);
       ITL_CHAR_BUF_CLEAR(fb);
+      itl_g_row_cache_flush_count = itl_g_flush_count;
       return true;
     }
   }
@@ -9637,6 +9650,29 @@ itl_le_tty_refresh_frame(itl_le_t *le)
   }
 #endif
   itl_vi_sync_cursor_shape(b);
+  if (!itl_g_tty_should_refresh_text && !should_draw_hint_only &&
+      !itl_g_tty_first_render && itl_g_picker_footer_query == NULL &&
+      itl_g_minibuffer_label == NULL &&
+      itl_g_row_cache_flush_count == itl_g_flush_count)
+  {
+    size_t cursor_row = m.cursor_row - (is_view_active ? view_top : 0);
+    size_t prev_row   = itl_g_le_prev_cursor_row - 1;
+
+    if (cursor_row < prev_row) ITL_TTY_MOVE_UP(b, prev_row - cursor_row);
+    if (cursor_row > prev_row) ITL_TTY_MOVE_DOWN(b, cursor_row - prev_row);
+    if (m.cursor_col != itl_g_le_prev_cursor_col)
+      ITL_TTY_MOVE_TO_COLUMN(b, m.cursor_col + 1);
+    if (is_view_active) {
+      m.total_rows = view_rows;
+      m.cursor_row = cursor_row;
+    }
+    itl_le_commit_geometry(m, le->cursor_position == le->line->length);
+    itl_g_tty_plain_append_pending = false;
+    ITL_CHAR_BUF_DUMP(b);
+    ITL_CHAR_BUF_CLEAR(b);
+    itl_g_row_cache_flush_count = itl_g_flush_count;
+    return true;
+  }
   ITL_TTY_HIDE_CURSOR(b);
   ITL_TTY_AUTOWRAP_OFF(b);
 
@@ -10053,12 +10089,9 @@ itl_le_tty_refresh_frame(itl_le_t *le)
   }
 
   if (itl_g_picker_footer_query != NULL && itl_g_picker_footer_row != 0) {
-    itl_char_buf_append_cstr(b, "\x1b[");
-    itl_char_buf_append_size_t(b, itl_full_screen_title_rows() + view_rows +
-                                      itl_g_picker_footer_row);
-    itl_char_buf_append_byte(b, ';');
-    itl_char_buf_append_size_t(b, itl_g_picker_footer_column + 1);
-    itl_char_buf_append_byte(b, 'H');
+    itl_picker_move_to_cell(b, itl_full_screen_title_rows() + view_rows +
+                                   itl_g_picker_footer_row,
+                            itl_g_picker_footer_column + 1);
   } else {
     ITL_TTY_MOVE_TO_COLUMN(b, m.cursor_col + 1);
   }
@@ -12249,7 +12282,8 @@ itl_picker_layout(size_t cols, size_t row_budget)
   size_t               selected = itl_g_minibuffer_path_selected;
   size_t               width =
       cols > itl_g_picker_anchor + 1 ? cols - itl_g_picker_anchor - 1 : 0;
-  itl_char_buf_t *row;
+  /* Hint composition runs outside the loop that discards offscreen text. */
+  itl_char_buf_t *row = &itl_g_view_discard;
   size_t          end, index;
   bool            show_help, show_summary;
   char            count[sizeof("showing - of ") + 9 * sizeof(size_t)];
@@ -12264,10 +12298,6 @@ itl_picker_layout(size_t cols, size_t row_budget)
   }
 
   if (has_query) --row_budget;
-
-  row               = itl_char_buf_alloc();
-  size_t start_len  = itl_g_hint_next_len;
-  size_t start_rows = itl_g_hint_next_rows;
 
   show_help = row_budget >= 3;
   row_budget -= show_help;
@@ -12327,27 +12357,20 @@ itl_picker_layout(size_t cols, size_t row_budget)
                           false, false);
   }
 
+  /* Empty rows are part of the bottom-aligned footer. Each owns only its
+     line: a clear-to-end-of-screen here would erase other cached rows. */
   if (itl_g_open_file_callback != NULL && itl_g_full_screen &&
-      itl_g_hint_next_rows > start_rows)
-  {
-    size_t built_len  = itl_g_hint_next_len - start_len;
-    size_t built_rows = itl_g_hint_next_rows - start_rows;
-    size_t prefix     = available_rows - built_rows;
-    const char clear[] = "\x1b[J";
-    size_t clear_len   = sizeof(clear) - 1;
-
-    if (built_len + prefix + clear_len < sizeof(itl_g_hint_next) - start_len) {
-      memmove(itl_g_hint_next + start_len + prefix + clear_len,
-              itl_g_hint_next + start_len, built_len);
-      memcpy(itl_g_hint_next + start_len, clear, clear_len);
-      memset(itl_g_hint_next + start_len + clear_len, '\n', prefix);
-      itl_g_hint_next_len += prefix + clear_len;
+      itl_g_hint_next_rows != 0) {
+    size_t prefix = available_rows - itl_g_hint_next_rows;
+    if (prefix != 0 && prefix < sizeof(itl_g_hint_next) - itl_g_hint_next_len) {
+      memmove(itl_g_hint_next + prefix, itl_g_hint_next, itl_g_hint_next_len);
+      memset(itl_g_hint_next, '\n', prefix);
+      itl_g_hint_next_len += prefix;
       itl_g_hint_next_rows += prefix;
       if (itl_g_picker_footer_row != 0) itl_g_picker_footer_row += prefix;
     }
   }
   itl_g_hint_next[itl_g_hint_next_len] = '\0';
-  ITL_CHAR_BUF_FREE(row);
 }
 
 /* Park the caret on the column the rows start at. The leftmost column is where
@@ -15598,6 +15621,7 @@ itl_completion_menu_loop(itl_le_t              *le,
   size_t original_cursor    = le->cursor_position;
   bool   has_original_line  = original_line != NULL;
   bool   is_path_search     = false;
+  bool   should_draw_menu = true;
 
   state.is_debounced = false;
   itl_menu_adopt_base(le, source, &state, &result);
@@ -15624,8 +15648,12 @@ itl_completion_menu_loop(itl_le_t              *le,
       itl_g_menu_search_input = search_input;
       previewed               = (size_t) -1;
     }
-    window_start = itl_menu_render(le, source, &state, &result, is_path_search,
-                                   selected, window_start, &previewed);
+    if (should_draw_menu) {
+      window_start = itl_menu_render(le, source, &state, &result,
+                                     is_path_search, selected, window_start,
+                                     &previewed);
+    }
+    should_draw_menu = true;
     itl_frame_batch_end();
     itl_frame_batch_begin();
 
@@ -15646,18 +15674,42 @@ itl_completion_menu_loop(itl_le_t              *le,
       if (is_path_search && result.has_more_paths) {
         uint32_t held_id =
             result.path_row_id != NULL ? result.path_row_id(selected) : 0;
+        /* A streaming search paints at most this many candidate rows. IDs
+           remain valid across gathers; borrowed names do not. */
+        uint32_t ids[ITL_MENU_MAX_ROWS];
+        bool has_ids = result.path_row_id != NULL;
+        size_t count = ITL_MIN(result.count - window_start, ITL_MENU_MAX_ROWS);
+        size_t previous_flush = itl_g_flush_count;
+        if (has_ids) {
+          for (size_t i = 0; i < count; ++i) {
+            ids[i] = result.path_row_id(window_start + i);
+          }
+        }
         if (!itl_menu_rebase(le, source, &state, &result)) {
           result.has_more_paths = false;
           itl_menu_empty_candidates(&result);
         }
         if (!result.has_more_paths) itl_g_menu_due_ms = 0;
-        if (held_id == 0 || result.path_row_id == NULL ||
+        if (result.path_row_id == NULL || !has_ids ||
             result.path_row_id(selected) != held_id)
         {
           selected  = result.path_row_of != NULL
                           ? result.path_row_of(held_id, selected)
                           : 0;
           previewed = (size_t) -1;
+        } else if (result.has_more_paths && !itl_g_tty_changed_size &&
+                   previous_flush == itl_g_flush_count &&
+                   window_start <= result.count &&
+                   count == ITL_MIN(result.count - window_start,
+                                    ITL_MENU_MAX_ROWS))
+        {
+          should_draw_menu = false;
+          for (size_t i = 0; i < count; ++i) {
+            if (result.path_row_id(window_start + i) != ids[i]) {
+              should_draw_menu = true;
+              break;
+            }
+          }
         }
         continue;
       }
@@ -21288,8 +21340,9 @@ itl_picker_needs_separator(itl_utf8_t ch)
 ITL_DEF bool
 itl_picker_insert_at(itl_le_t *le, const char *path, size_t start, size_t end);
 
-/* Render the live query without changing the buffer or the search text. */
-ITL_DEF void
+/* Prepare the live query without changing the buffer or the search text.
+   Return whether the query as drawn on the input line changed. */
+ITL_DEF bool
 itl_picker_preview(itl_le_t            *le,
                    const itl_string_t  *original,
                    itl_string_t        *display,
@@ -21301,10 +21354,14 @@ itl_picker_preview(itl_le_t            *le,
                    size_t               text_length,
                    size_t               caret,
                    size_t               root_length,
-                   const tl_completion *paths)
+                   const tl_completion *paths,
+                   bool                 has_display)
 {
   size_t cols = itl_g_tty_prev_cols, rows = itl_g_tty_prev_rows;
   size_t row = 0, column, indent, room, fit, drawn;
+  size_t previous_cursor = le->cursor_position;
+  size_t previous_color_start = itl_g_picker_color_start;
+  size_t previous_query_start = itl_g_picker_query_start;
   bool   gap = !itl_g_full_screen && position > 0 && text_length != 0 &&
                itl_picker_needs_separator(original->chars[position - 1]);
 
@@ -21323,12 +21380,16 @@ itl_picker_preview(itl_le_t            *le,
   if (gap) itl_char_buf_append_byte(scratch, ' ');
   drawn = itl_char_buf_append_visible(scratch, text, text_length, fit, false);
   if (fit < room) itl_char_buf_append_cstr(scratch, ITL_MENU_CUT_MARK);
-  itl_string_clear(query);
-  if (scratch->size != 0)
-    (void) itl_string_from_bytes(query, scratch->data, scratch->size);
-  itl_string_copy(display, original);
-  if (query->length != 0 || end != position)
-    itl_undo_splice(display, position, end - position, query);
+  bool changed = !has_display ||
+                 !itl_string_equal_bytes(query, scratch->data, scratch->size);
+  if (changed) {
+    itl_string_clear(query);
+    if (scratch->size != 0)
+      (void) itl_string_from_bytes(query, scratch->data, scratch->size);
+    itl_string_copy(display, original);
+    if (query->length != 0 || end != position)
+      itl_undo_splice(display, position, end - position, query);
+  }
   le->line = display;
   le->cursor_position =
       position + ITL_MIN(query->length, gap + tl_utf8_strnlen(text, caret));
@@ -21345,6 +21406,53 @@ itl_picker_preview(itl_le_t            *le,
   } else {
     itl_ghost_clear();
   }
+  return changed || previous_cursor != le->cursor_position ||
+         previous_color_start != itl_g_picker_color_start ||
+         previous_query_start != itl_g_picker_query_start;
+}
+
+/* Discovery changes the rows below the input, not the input itself. Leave
+   the shell prompts in place, even when a growing list scrolls the terminal. */
+ITL_DEF void
+itl_picker_refresh_rows(void)
+{
+  size_t old_row = itl_g_picker_footer_row, old_col = itl_g_picker_footer_column;
+  size_t block_rows = itl_g_le_prev_total_rows;
+  size_t budget = itl_hint_row_budget(itl_g_tty_prev_rows, block_rows);
+  size_t last_row = itl_full_screen_title_rows() + block_rows;
+  size_t below_caret = block_rows - itl_g_le_prev_cursor_row;
+  itl_char_buf_t *b = &itl_g_char_buffer;
+
+  itl_hint_layout(ITL_MAX(itl_g_tty_prev_cols, 1), budget);
+  bool rows_changed = !itl_hint_is_unchanged();
+  if (!rows_changed && old_row == itl_g_picker_footer_row &&
+      old_col == itl_g_picker_footer_column) return;
+
+  if (rows_changed) {
+    ITL_TTY_HIDE_CURSOR(b);
+    if (itl_g_full_screen) {
+      itl_picker_move_to_cell(b, last_row, 1);
+    } else if (below_caret != 0) {
+      ITL_TTY_MOVE_DOWN(b, below_caret);
+    }
+    itl_le_tty_draw_hint(b, budget);
+    if (!itl_g_full_screen && below_caret != 0) ITL_TTY_MOVE_UP(b, below_caret);
+  }
+  if (itl_g_full_screen) {
+    size_t row = itl_full_screen_title_rows() + itl_g_le_prev_cursor_row;
+    size_t col = itl_g_le_prev_cursor_col;
+    if (itl_g_picker_footer_row != 0) {
+      row = last_row + itl_g_picker_footer_row;
+      col = itl_g_picker_footer_column;
+    }
+    itl_picker_move_to_cell(b, row, col + 1);
+  } else {
+    ITL_TTY_MOVE_TO_COLUMN(b, itl_g_le_prev_cursor_col + 1);
+  }
+  if (rows_changed) ITL_TTY_SHOW_CURSOR(b);
+  ITL_CHAR_BUF_DUMP(b);
+  ITL_CHAR_BUF_CLEAR(b);
+  itl_g_row_cache_flush_count = itl_g_flush_count;
 }
 
 ITL_DEF size_t
@@ -21464,6 +21572,9 @@ itl_minibuffer_read(itl_le_t       *le,
   uint64_t saved_menu_due            = itl_g_menu_due_ms;
   bool     has_selected_path         = false;
   bool     has_completed_path_prefix = false;
+  bool     has_picker_frame          = false;
+  size_t   picker_flush_count        = 0;
+  itl_char_buf_t shown_ghost         = ITL_ZERO_INIT;
   uint8_t  byte;
 
   text[0] = '\0';
@@ -21520,18 +21631,40 @@ itl_minibuffer_read(itl_le_t       *le,
     }
 
     if (itl_g_minibuffer_completes_paths) {
-      itl_picker_preview(le, has_footer_query ? original : saved_line, display,
-                         preview, status, has_footer_query ? 0 : picker_position,
-                         has_footer_query ? 0 : picker_end, text, text_length,
-                         query_caret, root_length, &paths);
+      bool input_changed = itl_picker_preview(
+          le, has_footer_query ? original : saved_line, display, preview, status,
+          has_footer_query ? 0 : picker_position, has_footer_query ? 0 : picker_end,
+          text, text_length, query_caret, root_length, &paths, has_picker_frame);
       if (has_footer_query) {
         itl_g_picker_footer_caret = le->cursor_position;
         le->line = saved_line;
         le->cursor_position = saved_cursor;
       }
-      if (itl_g_open_file_callback != NULL) itl_le_invalidate_prev_frame();
-      itl_g_tty_should_refresh_text = true;
-      itl_le_tty_refresh(le);
+      bool reuse_input = has_picker_frame && !itl_g_tty_first_render &&
+                         !itl_g_tty_changed_size &&
+                         picker_flush_count == itl_g_flush_count &&
+                         itl_g_row_cache_flush_count == itl_g_flush_count;
+      if (reuse_input && !has_footer_query) {
+        bool show_ghost = le->cursor_position == le->line->length &&
+                          itl_g_le_prev_cursor_col + itl_g_ghost_width <
+                              itl_g_tty_prev_cols;
+        size_t ghost_len = show_ghost ? itl_g_ghost_len : 0;
+        reuse_input = !input_changed && ghost_len == shown_ghost.size &&
+                      (ghost_len == 0 ||
+                       memcmp(shown_ghost.data, itl_g_ghost, ghost_len) == 0);
+      }
+      if (reuse_input) {
+        itl_picker_refresh_rows();
+      } else {
+        itl_g_tty_should_refresh_text = true;
+        has_picker_frame = itl_le_tty_refresh(le);
+        ITL_CHAR_BUF_CLEAR(&shown_ghost);
+        if (!has_footer_query && itl_g_le_prev_ghost_len != 0) {
+          itl_char_buf_append_bytes(&shown_ghost, itl_g_ghost,
+                                    itl_g_le_prev_ghost_len);
+        }
+      }
+      picker_flush_count = itl_g_flush_count;
       if (is_streamed_picker) {
         itl_g_menu_due_ms = paths.has_more_paths ? itl_monotonic_ms() + 1 : 0;
         itl_wait_outcome wait = itl_le_wait_for_input(le, true);
@@ -21840,6 +21973,10 @@ itl_minibuffer_read(itl_le_t       *le,
 
     case TL_KEY_KILL_LINE:
       if (itl_g_minibuffer_completes_paths) {
+        if (query_caret != text_length) {
+          has_selected_path = false;
+          has_completed_path_prefix = false;
+        }
         text[query_caret] = '\0';
         text_length       = query_caret;
         if (query_caret < root_length) root_length = query_caret;
@@ -21882,6 +22019,8 @@ itl_minibuffer_read(itl_le_t       *le,
         memmove(text + query_caret, text + end, text_length - end + 1);
         text_length -= end - query_caret;
         itl_minibuffer_shrink_root(text, &root_length, query_caret, end);
+        has_selected_path = false;
+        has_completed_path_prefix = false;
         has_overflowed      = false;
         should_gather_paths = true;
       }
@@ -22019,6 +22158,7 @@ itl_minibuffer_read(itl_le_t       *le,
   ITL_STRING_FREE(display);
   ITL_STRING_FREE(preview);
   ITL_CHAR_BUF_FREE(status);
+  itl_char_buf_release(&shown_ghost);
 
   return is_accepted;
 }

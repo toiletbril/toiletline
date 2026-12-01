@@ -10266,7 +10266,7 @@ test_highlight_follows_the_caret(void)
   test_caret_highlight_move(&le, 1);
   was_same_spans_quiet = test_highlight_call_count == call_count + 1 &&
                          itl_g_debug_full_refresh_count == full_count &&
-                         !test_frame_capture_has(TEST_CARET_SGR);
+                         test_frame_capture_size == 0;
 
   tl_set_highlight_follows_cursor(0);
   full_count = itl_g_debug_full_refresh_count;
