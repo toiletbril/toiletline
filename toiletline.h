@@ -1582,8 +1582,8 @@ itl_legacy_ctrl_byte(uint32_t key)
 ITL_DEF ITL_THREAD_LOCAL bool itl_g_should_keep_ctrl_i = false;
 
 #if defined ITL_POSIX
-/* The TAB menu distinguishes Ctrl-Enter from its usual legacy Enter. */
-ITL_DEF ITL_THREAD_LOCAL bool itl_g_should_keep_ctrl_enter = false;
+/* The TAB menu distinguishes Ctrl-Enter and Ctrl-Tab from their legacy keys. */
+ITL_DEF ITL_THREAD_LOCAL bool itl_g_keep_menu_modifiers = false;
 #endif
 
 /* The legacy bytes for a key the kitty keyboard protocol reports as CSI code ;
@@ -1653,7 +1653,7 @@ itl_legacy_key_bytes(uint32_t code,
     return length;
   }
 
-  if (itl_g_should_keep_ctrl_enter && bits == 4u && key == 13) {
+  if (itl_g_keep_menu_modifiers && bits == 4u && (key == 13 || key == 9)) {
     return 0;
   }
 
@@ -5691,6 +5691,7 @@ itl_esc_parse_modified_key(unsigned code, unsigned modifier)
   if ((code == 13 || code == 57414) && !is_shift) {
     return TL_KEY_ENTER | TL_MOD_CTRL;
   }
+  if (code == 9 && !is_shift) return TL_KEY_TAB | TL_MOD_CTRL;
   if (code == 'i' && !is_shift) {
     return TL_KEY_HOVER;
   }
@@ -5868,6 +5869,7 @@ itl_esc_parse_win32(uint8_t byte)
     case 'G': event = TL_KEY_HOME; break;
     case 'O': event = TL_KEY_END; break;
     case 15:  event = TL_KEY_TAB | TL_MOD_SHIFT; break;
+    case 148: event = TL_KEY_TAB | TL_MOD_CTRL; break;
 
     case 147: event = TL_KEY_DELETE | TL_MOD_CTRL; break;
     case 'S': event = TL_KEY_DELETE; break;
@@ -15599,7 +15601,8 @@ ITL_DEF tl_status_code
 itl_completion_menu_loop(itl_le_t              *le,
                          const tl_completion   *initial,
                          const itl_menu_source *source,
-                         const char            *original_line)
+                         const char            *original_line,
+                         bool                  *should_pick_file)
 {
   tl_completion         result = *initial;
   itl_menu_filter_state state;
@@ -15727,6 +15730,14 @@ itl_completion_menu_loop(itl_le_t              *le,
 
     is_escape = byte == 27;
     key       = itl_esc_parse(byte);
+    if (source->should_submit_on_enter &&
+        (key == TL_KEY_FIND_FILE || key == (TL_KEY_TAB | TL_MOD_CTRL)))
+    {
+      itl_ghost_clear();
+      itl_undo_close_insert_run();
+      *should_pick_file = true;
+      break;
+    }
     /* In fuzzy mode plain Enter takes a candidate, never the submit path. */
     if (is_path_search && key == TL_KEY_ENTER) key = TL_KEY_TAB;
     kind = (tl_key_kind) (key & TL_MASK_KEY);
@@ -16270,21 +16281,23 @@ itl_completion_menu_loop(itl_le_t              *le,
 ITL_DEF tl_status_code
 itl_completion_menu_run(itl_le_t              *le,
                         const tl_completion   *initial,
-                        const itl_menu_source *source)
+                        const itl_menu_source *source,
+                        bool                  *should_pick_file)
 {
   tl_status_code status;
   char           storage[ITL_STRING_MAX_LEN];
   char          *original_line;
 #if defined ITL_POSIX
-  bool should_keep_ctrl_enter = itl_g_should_keep_ctrl_enter;
+  bool keep_menu_modifiers = itl_g_keep_menu_modifiers;
 
-  itl_g_should_keep_ctrl_enter = source->should_submit_on_enter;
+  itl_g_keep_menu_modifiers = source->should_submit_on_enter;
 #endif
 
   /* A copy that cannot be allocated leaves ctrl-g to cancel in place. */
   original_line = itl_string_acquire_cstr(le->line, storage, sizeof(storage));
   itl_frame_batch_begin();
-  status = itl_completion_menu_loop(le, initial, source, original_line);
+  status = itl_completion_menu_loop(le, initial, source, original_line,
+                                    should_pick_file);
   if (itl_g_menu_search_input) {
     itl_g_menu_search_input       = false;
     itl_g_tty_should_refresh_text = true;
@@ -16293,7 +16306,7 @@ itl_completion_menu_run(itl_le_t              *le,
     itl_g_close_path_search();
   }
 #if defined ITL_POSIX
-  itl_g_should_keep_ctrl_enter = should_keep_ctrl_enter;
+  itl_g_keep_menu_modifiers = keep_menu_modifiers;
 #endif
   itl_frame_batch_end();
   itl_string_release_cstr(original_line, storage);
@@ -16309,6 +16322,7 @@ itl_completion_menu(itl_le_t              *le,
                     const itl_menu_source *source)
 {
   tl_status_code status;
+  bool           should_pick_file = false;
   /* The full-screen menu covers the input rather than the hint rows, so the
      hints stay. */
   bool should_hold_hint = !itl_g_full_screen;
@@ -16318,7 +16332,7 @@ itl_completion_menu(itl_le_t              *le,
   }
   itl_g_menu_due_ms = 0;
   itl_menu_cache_open();
-  status                  = itl_completion_menu_run(le, initial, source);
+  status = itl_completion_menu_run(le, initial, source, &should_pick_file);
   itl_g_menu_is_next_word = false;
   itl_menu_cache_close();
   itl_menu_index_free(&itl_g_menu_index);
@@ -16327,7 +16341,7 @@ itl_completion_menu(itl_le_t              *le,
     itl_hint_release();
   }
 
-  return status;
+  return should_pick_file ? itl_emacs_pick_file(le, -1) : status;
 }
 
 /* True when the common prefix that replaced a token leaves the list the host

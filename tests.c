@@ -4461,6 +4461,7 @@ menu_keys_gathers(const char *text,
   tl_completion                initial             = ITL_ZERO_INIT;
   itl_le_t                     le                  = ITL_ZERO_INIT;
   itl_string_t                *line                = itl_string_alloc();
+  bool                         should_pick_file    = false;
 
   out_line[0] = '\0';
   if (pipe(pipe_descriptors) != 0) goto cleanup;
@@ -4491,7 +4492,7 @@ menu_keys_gathers(const char *text,
   test_word_gather_calls = 0;
   (void) test_word_gather(&le, &initial);
   test_word_gather_calls = 0;
-  (void) itl_completion_menu_run(&le, &initial, &source);
+  (void) itl_completion_menu_run(&le, &initial, &source, &should_pick_file);
   calls = test_word_gather_calls;
   itl_string_to_cstr(line, out_line, out_size);
 
