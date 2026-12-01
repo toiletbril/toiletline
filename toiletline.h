@@ -11748,7 +11748,7 @@ itl_vi_ex_command(itl_le_t *le);
 ITL_DEF tl_status_code
 itl_emacs_find_file(itl_le_t *le, const char *path);
 ITL_DEF tl_status_code
-itl_emacs_pick_file(itl_le_t *le, int command_index);
+itl_emacs_pick_file(itl_le_t *le, int command_index, bool *was_escaped);
 ITL_DEF tl_status_code
 itl_vi_visual_loop(itl_le_t *le, bool is_linewise, size_t anchor);
 ITL_DEF tl_status_code
@@ -15601,8 +15601,7 @@ ITL_DEF tl_status_code
 itl_completion_menu_loop(itl_le_t              *le,
                          const tl_completion   *initial,
                          const itl_menu_source *source,
-                         const char            *original_line,
-                         bool                  *should_pick_file)
+                         const char            *original_line)
 {
   tl_completion         result = *initial;
   itl_menu_filter_state state;
@@ -15735,8 +15734,17 @@ itl_completion_menu_loop(itl_le_t              *le,
     {
       itl_ghost_clear();
       itl_undo_close_insert_run();
-      *should_pick_file = true;
-      break;
+      bool was_escaped = false;
+      itl_menu_erase();
+      itl_g_menu_search_input = false;
+      itl_frame_batch_end();
+      if (!itl_g_full_screen) itl_hint_release();
+      tl_status_code status = itl_emacs_pick_file(le, -1, &was_escaped);
+      if (!itl_g_full_screen) itl_hint_hold(le);
+      itl_frame_batch_begin();
+      if (!was_escaped) return status;
+      previewed = (size_t) -1;
+      continue;
     }
     /* In fuzzy mode plain Enter takes a candidate, never the submit path. */
     if (is_path_search && key == TL_KEY_ENTER) key = TL_KEY_TAB;
@@ -16281,8 +16289,7 @@ itl_completion_menu_loop(itl_le_t              *le,
 ITL_DEF tl_status_code
 itl_completion_menu_run(itl_le_t              *le,
                         const tl_completion   *initial,
-                        const itl_menu_source *source,
-                        bool                  *should_pick_file)
+                        const itl_menu_source *source)
 {
   tl_status_code status;
   char           storage[ITL_STRING_MAX_LEN];
@@ -16296,8 +16303,7 @@ itl_completion_menu_run(itl_le_t              *le,
   /* A copy that cannot be allocated leaves ctrl-g to cancel in place. */
   original_line = itl_string_acquire_cstr(le->line, storage, sizeof(storage));
   itl_frame_batch_begin();
-  status = itl_completion_menu_loop(le, initial, source, original_line,
-                                    should_pick_file);
+  status = itl_completion_menu_loop(le, initial, source, original_line);
   if (itl_g_menu_search_input) {
     itl_g_menu_search_input       = false;
     itl_g_tty_should_refresh_text = true;
@@ -16322,7 +16328,6 @@ itl_completion_menu(itl_le_t              *le,
                     const itl_menu_source *source)
 {
   tl_status_code status;
-  bool           should_pick_file = false;
   /* The full-screen menu covers the input rather than the hint rows, so the
      hints stay. */
   bool should_hold_hint = !itl_g_full_screen;
@@ -16332,7 +16337,7 @@ itl_completion_menu(itl_le_t              *le,
   }
   itl_g_menu_due_ms = 0;
   itl_menu_cache_open();
-  status = itl_completion_menu_run(le, initial, source, &should_pick_file);
+  status = itl_completion_menu_run(le, initial, source);
   itl_g_menu_is_next_word = false;
   itl_menu_cache_close();
   itl_menu_index_free(&itl_g_menu_index);
@@ -16341,7 +16346,7 @@ itl_completion_menu(itl_le_t              *le,
     itl_hint_release();
   }
 
-  return should_pick_file ? itl_emacs_pick_file(le, -1) : status;
+  return status;
 }
 
 /* True when the common prefix that replaced a token leaves the list the host
@@ -17872,7 +17877,7 @@ itl_le_key_handle_bounded(itl_le_t *le, int esc, size_t delete_limit)
     break;
 
   case TL_KEY_EDIT_EXTERNAL: itl_le_edit_external(le); break;
-  case TL_KEY_FIND_FILE:     return itl_emacs_pick_file(le, -1);
+  case TL_KEY_FIND_FILE:     return itl_emacs_pick_file(le, -1, NULL);
 
   case TL_KEY_SUSPEND: {
 #if defined ITL_SUSPEND
@@ -21550,7 +21555,8 @@ itl_minibuffer_read(itl_le_t       *le,
                     const char     *label,
                     itl_prefix_kind kind,
                     char           *text,
-                    size_t          text_size)
+                    size_t          text_size,
+                    bool           *was_escaped)
 {
   itl_string_t   *original = itl_string_alloc();
   itl_string_t   *display  = itl_string_alloc();
@@ -21796,6 +21802,10 @@ itl_minibuffer_read(itl_le_t       *le,
       }
     }
 
+    if (was_escaped != NULL && byte == 27 && !itl_input_is_pending()) {
+      *was_escaped = true;
+      break;
+    }
     key      = itl_esc_parse(byte);
     key_kind = key & TL_MASK_KEY;
     if (itl_g_minibuffer_completes_paths) {
@@ -22205,8 +22215,8 @@ itl_le_find(itl_le_t   *le,
   }
   itl_g_find_hint       = hint;
   itl_g_minibuffer_hint = hint;
-  is_accepted =
-      itl_minibuffer_read(le, label, ITL_PREFIX_MINIBUFFER, text, sizeof(text));
+  is_accepted = itl_minibuffer_read(le, label, ITL_PREFIX_MINIBUFFER, text,
+                                    sizeof(text), NULL);
   itl_g_is_finding = false;
   /* Only an accepted match sets the direction of the next vi n and N. */
   if (is_accepted && itl_g_find_has_match) {
@@ -22317,7 +22327,7 @@ itl_vi_ex_command(itl_le_t *le)
   int              substitution_result;
 
   if (itl_minibuffer_read(le, itl_g_vi_ex_has_range ? ":'<,'>" : ":",
-                          ITL_PREFIX_VI_EX, command, itl_g_line_max + 1))
+                          ITL_PREFIX_VI_EX, command, itl_g_line_max + 1, NULL))
   {
     size_t header_length = 1;
 
@@ -22365,7 +22375,7 @@ itl_vi_ex_command(itl_le_t *le)
                (itl_g_open_file_callback != NULL ||
                 itl_g_file_picker_quote != NULL))
     {
-      result = itl_emacs_pick_file(le, -1);
+      result = itl_emacs_pick_file(le, -1, NULL);
     } else if (strcmp(command, "e") == 0 || strcmp(command, "edit") == 0) {
       /* Vi mode ignores Ctrl-X, so this is its way to the external editor. */
       result = itl_le_key_handle(le, TL_KEY_EDIT_EXTERNAL);
@@ -22442,7 +22452,7 @@ itl_emacs_find_file(itl_le_t *le, const char *path)
       itl_g_minibuffer_hint = "enter save, discard, or cancel";
       if (!itl_minibuffer_read(
               le, "there are unsaved changes. save (s), discard (d), cancel (c): ",
-              ITL_PREFIX_MINIBUFFER, answer, sizeof(answer)) ||
+              ITL_PREFIX_MINIBUFFER, answer, sizeof(answer), NULL) ||
           answer[0] == '\0' || strcmp(answer, "c") == 0 ||
           strcmp(answer, "cancel") == 0)
       {
@@ -22528,7 +22538,7 @@ itl_picker_insert_at(itl_le_t *le, const char *path, size_t start, size_t end)
 }
 
 ITL_DEF tl_status_code
-itl_emacs_pick_file(itl_le_t *le, int command_index)
+itl_emacs_pick_file(itl_le_t *le, int command_index, bool *was_escaped)
 {
   char          *path;
   bool           is_read;
@@ -22543,7 +22553,7 @@ itl_emacs_pick_file(itl_le_t *le, int command_index)
                : "search to open another file";
   itl_g_minibuffer_completes_paths = true;
   is_read = itl_minibuffer_read(le, "", ITL_PREFIX_MINIBUFFER, path,
-                                itl_g_line_max + 1);
+                                itl_g_line_max + 1, was_escaped);
   itl_g_minibuffer_completes_paths = false;
   if (is_shell) {
     ITL_FREE(path);
@@ -22579,7 +22589,7 @@ itl_emacs_run_command(itl_le_t *le, size_t index)
     if (itl_g_open_file_callback != NULL)
       return itl_emacs_find_file(le, itl_g_emacs_last_path);
     if (itl_g_file_picker_quote != NULL)
-      return itl_emacs_pick_file(le, (int) index);
+      return itl_emacs_pick_file(le, (int) index, NULL);
     return TL_SUCCESS;
   }
   if (action == ITL_EMACS_SAVE_AND_QUIT) {
@@ -22689,7 +22699,7 @@ itl_emacs_read_replacement(itl_le_t         *le,
   strcat(label, ": ");
   if (!itl_minibuffer_read(le, label, ITL_PREFIX_MINIBUFFER,
                            substitution->old_text,
-                           sizeof(substitution->old_text)) ||
+                           sizeof(substitution->old_text), NULL) ||
       substitution->old_text[0] == '\0')
   {
     return false;
@@ -22706,7 +22716,7 @@ itl_emacs_read_replacement(itl_le_t         *le,
   strcat(label, " with: ");
   if (!itl_minibuffer_read(le, label, ITL_PREFIX_MINIBUFFER,
                            substitution->new_text,
-                           sizeof(substitution->new_text)))
+                           sizeof(substitution->new_text), NULL))
   {
     return false;
   }
@@ -22753,7 +22763,7 @@ itl_emacs_read_option(itl_le_t *le, int action)
     option_label = "Save option: ";
   }
   is_read = itl_minibuffer_read(le, option_label, ITL_PREFIX_MINIBUFFER, option,
-                                sizeof(option));
+                                sizeof(option), NULL);
   itl_g_minibuffer_completes_options = false;
   if (!is_read || (option[0] == '\0' && action != ITL_EMACS_SAVE_OPTION)) {
     return false;
@@ -22766,7 +22776,7 @@ itl_emacs_read_option(itl_le_t *le, int action)
     strcat(label, option);
     strcat(label, " to: ");
     if (!itl_minibuffer_read(le, label, ITL_PREFIX_MINIBUFFER, value,
-                             sizeof(value)))
+                             sizeof(value), NULL))
     {
       return false;
     }
@@ -22785,7 +22795,8 @@ itl_emacs_execute_command(itl_le_t *le)
   size_t           i;
   int              action;
 
-  if (!itl_minibuffer_read(le, "M-x ", ITL_PREFIX_EMACS_X, name, sizeof(name)))
+  if (!itl_minibuffer_read(le, "M-x ", ITL_PREFIX_EMACS_X, name, sizeof(name),
+                           NULL))
   {
     return TL_SUCCESS;
   }
@@ -22812,7 +22823,7 @@ itl_emacs_execute_command(itl_le_t *le)
 
     itl_g_minibuffer_hint = "enter a positive line number";
     if (!itl_minibuffer_read(le, "Goto line: ", ITL_PREFIX_MINIBUFFER, answer,
-                             sizeof(answer)) ||
+                             sizeof(answer), NULL) ||
         answer[0] == '\0')
     {
       return TL_SUCCESS;
@@ -22834,7 +22845,9 @@ itl_emacs_execute_command(itl_le_t *le)
     }
     itl_g_emacs_last_line_number = line_number;
   }
-  if (action == ITL_EMACS_FIND_FILE) return itl_emacs_pick_file(le, (int) i);
+  if (action == ITL_EMACS_FIND_FILE) {
+    return itl_emacs_pick_file(le, (int) i, NULL);
+  }
   if (action == ITL_EMACS_REPLACE_STRING || action == ITL_EMACS_REPLACE_REGEXP)
   {
     if (!itl_emacs_read_replacement(le, action == ITL_EMACS_REPLACE_REGEXP,
