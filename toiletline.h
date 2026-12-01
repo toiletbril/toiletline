@@ -608,8 +608,8 @@ tl_set_signal_keys(int enabled);
 
 /*
  * Asks the terminal for distinct reports of modified keys while raw mode is on,
- * through the kitty keyboard protocol's disambiguate flag and xterm's
- * modifyOtherKeys level 1. A terminal without either ignores the requests. A
+ * through kitty disambiguation and alternate keys, and xterm modifyOtherKeys
+ * level 1. A terminal without either ignores the requests. A
  * key reported in one of those forms that has a legacy encoding is read as the
  * legacy bytes, so every binding behaves the same, and a key without one, such
  * as Ctrl-Shift-Z, becomes distinct. The requests are withdrawn whenever raw
@@ -981,6 +981,7 @@ itl_tty_is_tty(void)
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <termios.h>
+#include <stdio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1338,11 +1339,8 @@ itl_exit_raw_mode_impl(void)
 ITL_DEF ITL_THREAD_LOCAL int itl_g_vi_cursor_shape =
     ITL_VI_CURSOR_DEFAULT_SHAPE;
 
-/* The kitty push of the disambiguate flag with xterm's modifyOtherKeys level 1,
-   and the kitty pop with the modifyOtherKeys reset to the terminal's own
-   setting. A terminal that knows neither sees private-marker sequences it
-   discards. */
-#define ITL_EXTENDED_KEYS_ON  "\x1b[>1u\x1b[>4;1m"
+/* Request xterm level 1 and push kitty disambiguation plus alternate keys. */
+#define ITL_EXTENDED_KEYS_ON  "\x1b[>4;1m\x1b[>5u"
 #define ITL_EXTENDED_KEYS_OFF "\x1b[<u\x1b[>4m"
 
 ITL_DEF ITL_THREAD_LOCAL bool itl_g_extended_keys_enabled = false;
@@ -1517,7 +1515,7 @@ itl_read_tty_byte(uint8_t *buffer)
 }
 
 #if defined ITL_POSIX
-#define ITL_LEGACY_KEY_SIZE 8
+#define ITL_LEGACY_KEY_SIZE 12
 
 ITL_DEF size_t
 itl_utf8_encode_codepoint(uint32_t codepoint, uint8_t *out)
@@ -1729,6 +1727,20 @@ itl_legacy_key_bytes(uint32_t code,
   return length + itl_utf8_encode_codepoint(key, out + length);
 }
 
+ITL_DEF int
+itl_alt_key(uint8_t byte);
+ITL_DEF int
+itl_esc_parse_modified_key(unsigned code, unsigned modifier);
+
+/* A Ctrl byte may also be a chord prefix or a command in a modal reader. */
+ITL_DEF bool
+itl_has_shortcut_bytes(const uint8_t *bytes, size_t count)
+{
+  if (count == 0) return false;
+  if (bytes[0] != 27 || count == 1) return true;
+  return count == 2 && itl_alt_key(bytes[1]) != (TL_KEY_CHAR | TL_MOD_ALT);
+}
+
 #define ITL_CSI_FIELD_MAX 3
 
 /* Decodes the parameters and final byte of a CSI sequence into the legacy
@@ -1768,8 +1780,34 @@ itl_legacy_csi_key_bytes(const uint8_t *sequence, size_t size, uint8_t *out)
     if (fields[1][1] == 3) {
       return 0;
     }
-    return itl_legacy_key_bytes(fields[0][0], fields[0][1],
-                                (unsigned) fields[1][0], out);
+    unsigned modifier = (unsigned) fields[1][0];
+    unsigned bits     = modifier > 0 ? modifier - 1 : 0;
+    uint32_t code     = fields[0][0];
+    uint32_t base     = fields[0][2];
+    size_t count = itl_legacy_key_bytes(code, fields[0][1], modifier, out);
+    if (base < 32 || base >= 127 || base == code || code < 32 ||
+        (code >= 57344 && code < 63744) || (bits & (2u | 4u | 32u)) == 0 ||
+        (bits & ~(1u | 2u | 4u | 32u | 64u | 128u)) != 0 ||
+        fields[2][0] != 0 || itl_has_shortcut_bytes(out, count))
+    {
+      return count;
+    }
+    if (count == 0 && itl_esc_parse_modified_key(code, modifier) != TL_KEY_UNKN)
+      return 0;
+
+    uint8_t fallback[ITL_LEGACY_KEY_SIZE];
+    size_t size = itl_legacy_key_bytes(base, 0, modifier, fallback);
+    if (itl_has_shortcut_bytes(fallback, size)) {
+      memcpy(out, fallback, size);
+      return size;
+    }
+    /* Keys without legacy bytes (e.g. Ctrl-Shift-Z) stay CSI u for the
+       normal key parser, with the resolved shortcut in the primary field. */
+    if (size == 0 && itl_esc_parse_modified_key(base, modifier) != TL_KEY_UNKN) {
+      return (size_t) snprintf((char *) out, ITL_LEGACY_KEY_SIZE,
+                               "\x1b[%u;%uu", (unsigned) base, modifier);
+    }
+    return count;
   }
   if (final_byte == '~' && fields[0][0] == 27 && fields[0][1] == 0 &&
       field == 2)
