@@ -114,8 +114,8 @@ typedef enum
   TL_PRESSED_SUSPEND          = 4,
   TL_PRESSED_CONTROL_SEQUENCE = 5,
   TL_PRESSED_TAB              = 6,
-  /* Ctrl-X Ctrl-C, M-x kill-kosh, :q, and Ctrl-D on an empty buffer leave
-     without saving, and copy the buffer out as Enter does. */
+  /* Ctrl-X Ctrl-C, M-x kill-kosh, :q, and Ctrl-D on an empty buffer all quit
+     without saving. Each copies the buffer out just as Enter does. */
   TL_PRESSED_QUIT             = 7,
   /* :wq, :wq!, :x, :wqa, and :wqa! ask to save and leave. */
   TL_PRESSED_WRITE_QUIT = 8,
@@ -185,9 +185,9 @@ typedef enum
   TL_KEY_QUIT,
   /* Ctrl-X s and Ctrl-X Ctrl-S save through the save callback. */
   TL_KEY_SAVE,
-  /* A disambiguated Ctrl-I or Ctrl-X i. */
+  /* A disambiguated Ctrl-I and the Ctrl-X i chord both request hover. */
   TL_KEY_HOVER,
-  /* A mouse report of the full-screen layout. */
+  /* The full-screen layout receives mouse reports. */
   TL_KEY_MOUSE,
   /* Alt-U, Alt-L, and Alt-C change the case of the next word. */
   TL_KEY_UPCASE_WORD,
@@ -356,14 +356,14 @@ typedef struct tl_completion
   /* Nonzero when an accepted candidate takes no trailing space even with
      tl_set_space_after_completion on, for a word the user keeps typing. */
   int is_space_suppressed;
-  /* Optional keys aligned with candidates, with the same ownership. A key
-     may be NULL. preview returns borrowed plain text for immediate rendering
-     with one row per newline, or NULL for no body. The optional borrowed
-     heading precedes the body. The marker follows it in bold and the footer
-     takes one gray row.
-     For a directory, entry_row_count gives the rows of names and
-     entry_count gives the total number of eligible entries. A file body
-     marked is_file_description appears in bold. */
+  /* The optional detail keys use the same indices and ownership rules as the
+     candidates. A key may be NULL. preview returns borrowed plain text or
+     NULL for no body. The editor renders one row per newline immediately.
+     The optional borrowed heading precedes the body. The bold marker follows
+     the body, and the footer occupies one gray row.
+     For a directory, entry_row_count counts rows of names and entry_count
+     counts all eligible entries. If is_file_description is set, the editor
+     shows the file body in bold. */
   const char *const *detail_keys;
   const char *(*preview)(const char  *candidate,
                          const char  *detail_key,
@@ -373,12 +373,14 @@ typedef struct tl_completion
                          size_t      *entry_row_count,
                          size_t      *entry_count,
                          int         *is_file_description);
-  /* Nonzero when Ctrl-Right accepts a row and advances to the next word. */
+  /* is_spec_completion is nonzero when Ctrl-Right accepts a row and advances
+     to the next word. */
   int is_spec_completion;
-  /* A fresh Tab may insert before this token; menu acceptance replaces it. */
+  /* A fresh Tab may insert text before this token. The menu replaces the
+     token when the user accepts a candidate. */
   int is_initial_insert;
-  /* A path miss may open a search. The host fixes path_query_start at the
-     first unresolved codepoint when asked to search. */
+  /* A path miss may open a search. When the editor requests a search, the
+     host fixes path_query_start at the first unresolved codepoint. */
   bool   can_search_paths;
   bool   is_path_search;
   size_t path_query_start;
@@ -578,13 +580,14 @@ TL_DEF void
 tl_set_status(const char *status);
 
 /**
- * Lay the editor out over the whole terminal for a host that edits a file:
- * the input fills every row but the title and the last two, which hold the
- * status with the caret position and the edit mode with the save message or
- * the keys, and also the hints and the command line, and the completion menu
- * is drawn over the input next to the caret. Mouse reports are on while the
- * layout is. The host keeps the layout on the alternate screen, which the
- * editor leaves while an external editor runs. Off by default.
+ * Use the whole terminal when the host edits a file. The input fills every
+ * row except the title and the last two rows. Those two rows show the status
+ * and caret position, then the edit mode and either the save message or the
+ * keys. Hints and the command line also use those rows. The completion menu
+ * appears over the input next to the caret. The editor enables mouse reports
+ * in this layout. The host keeps the layout on the alternate screen. The
+ * editor leaves that screen while an external editor runs. The full-screen
+ * layout is off by default.
  */
 TL_DEF void
 tl_set_full_screen(int enabled);
@@ -607,14 +610,14 @@ TL_DEF tl_status_code
 tl_set_signal_keys(int enabled);
 
 /*
- * Asks the terminal for distinct reports of modified keys while raw mode is on,
- * through kitty disambiguation and alternate keys, and xterm modifyOtherKeys
- * level 1. A terminal without either ignores the requests. A
- * key reported in one of those forms that has a legacy encoding is read as the
- * legacy bytes, so every binding behaves the same, and a key without one, such
- * as Ctrl-Shift-Z, becomes distinct. The requests are withdrawn whenever raw
- * mode is left and while signal keys are on, since the kitty form of the
- * interrupt key raises no signal. POSIX only. Disabled by default.
+ * This POSIX-only option requests distinct reports for modified keys in raw
+ * mode. It uses kitty disambiguation and alternate keys, and xterm
+ * modifyOtherKeys level 1. Terminals that support neither ignore the requests.
+ * If a reported key has a legacy encoding, the editor reads its legacy bytes
+ * so existing bindings behave the same. Keys without a legacy encoding remain
+ * distinct. Ctrl-Shift-Z is one example. The editor withdraws the requests
+ * whenever it leaves raw mode and while signal keys are on because the kitty
+ * interrupt key does not raise a signal. The option is off by default.
  */
 TL_DEF void
 tl_set_extended_keys(int enabled);
@@ -1188,8 +1191,8 @@ ITL_DEF ITL_THREAD_LOCAL bool itl_g_entered_raw_mode = false;
 /* The layout of tl_set_full_screen. */
 ITL_DEF ITL_THREAD_LOCAL bool itl_g_full_screen = false;
 
-/* SGR mouse reports of presses, releases, drags, and the wheel, turned on with
-   the full-screen layout. */
+/* The full-screen layout enables SGR mouse reports for button presses,
+   releases, drags, and wheel events. */
 #define ITL_MOUSE_ON  "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
 #define ITL_MOUSE_OFF "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
 /* Set while the host lets the interrupt key raise a signal, so raw mode entered
@@ -1682,8 +1685,8 @@ itl_legacy_key_bytes(uint32_t code,
       out[length++] = (key == 8 || is_ctrl) ? 8 : 127;
       return length;
     }
-    /* Legacy Ctrl-Backspace is Ctrl-W, which the decoder reads as the same
-       backward word erase. */
+    /* Legacy Ctrl-Backspace sends Ctrl-W. The decoder uses the same backward
+       word erase for both keys. */
     out[length++] = (is_ctrl && key == 127) ? 23 : key == 8 ? 8 : 127;
     return length;
   }
@@ -1731,6 +1734,10 @@ ITL_DEF int
 itl_alt_key(uint8_t byte);
 ITL_DEF int
 itl_esc_parse_modified_key(unsigned code, unsigned modifier);
+
+ITL_DEF int
+itl_ctrl_x_key(uint8_t byte);
+ITL_DEF ITL_THREAD_LOCAL bool itl_g_reading_ctrl_x = false;
 
 /* A Ctrl byte may also be a chord prefix or a command in a modal reader. */
 ITL_DEF bool
@@ -1792,24 +1799,35 @@ itl_legacy_csi_key_bytes(const uint8_t *sequence, size_t size, uint8_t *out)
     if (base < 32 || base >= 127 || base == code || code < 32 ||
         (code >= 57344 && code < 63744) || (bits & (2u | 4u | 32u)) == 0 ||
         (bits & ~(1u | 2u | 4u | 32u | 64u | 128u)) != 0 ||
-        fields[2][0] != 0 || itl_has_shortcut_bytes(out, count))
+        fields[2][0] != 0)
     {
       return count;
     }
+    uint8_t fallback[ITL_LEGACY_KEY_SIZE];
+    size_t size;
+    if (itl_g_reading_ctrl_x) {
+      if (count == 1 && itl_ctrl_x_key(out[0]) != TL_KEY_UNKN) return count;
+      size = itl_legacy_key_bytes(base, 0, modifier, fallback);
+      if (size == 1 && itl_ctrl_x_key(fallback[0]) != TL_KEY_UNKN) {
+        out[0] = fallback[0];
+        return 1;
+      }
+    }
+    if (itl_has_shortcut_bytes(out, count)) return count;
     if (count == 0) {
       int active = itl_esc_parse_modified_key(code, modifier);
       if (active != TL_KEY_UNKN && active != (TL_KEY_CHAR | TL_MOD_ALT))
         return 0;
     }
 
-    uint8_t fallback[ITL_LEGACY_KEY_SIZE];
-    size_t size = itl_legacy_key_bytes(base, 0, modifier, fallback);
+    if (!itl_g_reading_ctrl_x)
+      size = itl_legacy_key_bytes(base, 0, modifier, fallback);
     if (itl_has_shortcut_bytes(fallback, size)) {
       memcpy(out, fallback, size);
       return size;
     }
-    /* Keys without legacy bytes (e.g. Ctrl-Shift-Z) stay CSI u for the
-       normal key parser, with the resolved shortcut in the primary field. */
+    /* Ctrl-Shift-Z has no legacy bytes. For such keys, keep CSI u and put
+       the resolved shortcut in the primary field for the normal key parser. */
     if (size == 0 && itl_esc_parse_modified_key(base, modifier) != TL_KEY_UNKN) {
       return (size_t) snprintf((char *) out, ITL_LEGACY_KEY_SIZE,
                                "\x1b[%u;%uu", (unsigned) base, modifier);
@@ -5679,12 +5697,11 @@ itl_alt_key(uint8_t byte)
   }
 }
 
-/* A character key with modifiers, reported by the kitty keyboard protocol as
-   CSI code ; modifier u or by xterm's modifyOtherKeys as CSI 27 ; modifier ;
-   code ~. The read path already turned every such key with a legacy form into
-   its legacy bytes. Ctrl-Shift-Z and, in the TAB menu, Ctrl-Enter keep a
-   distinct binding. A direct parse also maps Ctrl-Z. The lock bits 64 and
-   128 are ignored. */
+/* For a modified character key, kitty reports CSI code ; modifier u and
+   xterm's modifyOtherKeys reports CSI 27 ; modifier ; code ~. The reader
+   converts keys to legacy bytes whenever they have a legacy form. Ctrl-Shift-Z
+   keeps its own binding, as does Ctrl-Enter in the TAB menu. A direct parse
+   also maps Ctrl-Z. The parser ignores lock bits 64 and 128. */
 ITL_DEF int
 itl_esc_parse_modified_key(unsigned code, unsigned modifier)
 {
@@ -5931,15 +5948,9 @@ itl_esc_parse_win32(uint8_t byte)
 }
 #endif /* ITL_WIN32 */
 
-/* Ctrl-X is a prefix, so the key is the byte that follows it. Ctrl-X Ctrl-E
-   edits the line in the host's editor and Ctrl-X Ctrl-U undoes. */
 ITL_DEF int
-itl_esc_parse_ctrl_x(void)
+itl_ctrl_x_key(uint8_t byte)
 {
-  uint8_t byte;
-
-  ITL_TRY_READ_BYTE(&byte, return TL_KEY_UNKN);
-
   switch (byte) {
   case 5:   return TL_KEY_EDIT_EXTERNAL; /* ctrl e */
   case 6:   return TL_KEY_FIND_FILE;     /* ctrl f */
@@ -5955,8 +5966,25 @@ itl_esc_parse_ctrl_x(void)
     break;
   }
 
-  /* The chord is not bound, so the byte starts the next key and an arrow after
-     ctrl x still moves rather than inserting the tail of its sequence. */
+  return TL_KEY_UNKN;
+}
+
+ITL_DEF int
+itl_esc_parse_ctrl_x(void)
+{
+  uint8_t byte;
+#if defined ITL_POSIX
+  itl_g_reading_ctrl_x = true;
+#endif
+  bool did_read = ITL_READ_BYTE(&byte);
+#if defined ITL_POSIX
+  itl_g_reading_ctrl_x = false;
+#endif
+  if (!did_read) return TL_KEY_UNKN;
+  int key = itl_ctrl_x_key(byte);
+  if (key != TL_KEY_UNKN) return key;
+
+  /* Leave an unbound byte for the next key, including an arrow's ESC. */
   itl_g_pushback_byte = byte;
 
   return TL_KEY_UNKN;
@@ -6130,7 +6158,7 @@ ITL_DEF ITL_THREAD_LOCAL tl_hint_fn itl_g_hint_callback = NULL;
 /* The most rows of a body without line breaks. */
 #define ITL_HINT_WRAPPED_ROWS_MAX 3
 
-/* Help and a count or loading row do not consume candidate slots. */
+/* Help, count, and loading rows do not take up candidate slots. */
 #define ITL_PICKER_MAX_CANDIDATES 16
 #define ITL_PICKER_MAX_ROWS       (ITL_PICKER_MAX_CANDIDATES + 2)
 
@@ -6239,8 +6267,9 @@ ITL_DEF ITL_THREAD_LOCAL int (*itl_g_file_picker_gather)(
 ITL_DEF ITL_THREAD_LOCAL const char *(*itl_g_file_picker_quote)(
     const char *path)                                          = NULL;
 ITL_DEF ITL_THREAD_LOCAL void (*itl_g_file_picker_close)(void) = NULL;
-/* The host callback that opens a picked path. With NULL and a path completion
-   callback set, the picker inserts the path into the line instead. */
+/* The host callback opens the selected path. If it is NULL and the host
+   supplies a path completion callback, the picker inserts the path into
+   the line instead. */
 ITL_DEF ITL_THREAD_LOCAL tl_open_file_fn itl_g_open_file_callback = NULL;
 ITL_DEF ITL_THREAD_LOCAL char           *itl_g_emacs_last_path    = NULL;
 ITL_DEF ITL_THREAD_LOCAL int             itl_g_emacs_last_command = -1;
@@ -7703,8 +7732,8 @@ itl_le_view_rows(size_t tty_rows)
   return tty_rows > 3 ? tty_rows - 2 : 1;
 }
 
-/* A glyph can break before and after itself. On wider rows, an early wrap
-   leaves at most three cells unused before a four-cell tab. */
+/* A line can wrap both before and after a glyph. On wider rows, an early
+   wrap leaves at most three unused cells before a four-cell tab. */
 ITL_DEF bool
 itl_le_may_exceed_view(const itl_le_t *le, size_t cols, size_t indent,
                        size_t view_rows)
@@ -7989,7 +8018,7 @@ static const char *const itl_vi_ex_command_names[] = {
     "N",    "$",     "h", "help", "fzf",
 };
 
-/* A streamed name is borrowed until the next row lookup. */
+/* The caller borrows each streamed name until the next row lookup. */
 ITL_DEF const char *
 itl_picker_row_name(const tl_completion *paths, size_t row)
 {
@@ -8424,9 +8453,9 @@ itl_prefix_append_size(char *out, size_t out_size, size_t *length, size_t n)
   itl_prefix_append(out, out_size, length, digits + digit_count);
 }
 
-/* An open command line takes the first row, with its keys underneath.
-   A held prefix or a message comes next, otherwise show the file status
-   and caret position, then the edit mode and its keys or save message. */
+/* An open command line occupies the first row and its keys appear below it.
+   Otherwise, a held prefix or a message takes precedence. The usual rows show
+   file status and caret position, then edit mode and keys or a save message. */
 ITL_DEF const char *
 itl_full_screen_rows(char        *out,
                      size_t       out_size,
@@ -10065,8 +10094,8 @@ itl_le_tty_refresh_frame(itl_le_t *le)
       }
     }
 
-    /* A window counts only its own rows, and the caret row is taken from its
-       top. Other ghosts and the right prompt are left out of a window. */
+    /* A window counts only its own rows and measures the caret row from the
+       top. It omits other ghosts and the right prompt. */
     size_t screen_rows = is_view_active ? view_rows : m.total_rows;
     bool   was_ghost_drawn =
         picker_ghost ||
@@ -11646,8 +11675,8 @@ itl_path_component_start(const char *text, size_t position)
 ITL_DEF bool
 itl_menu_is_directory_name(const char *name);
 
-/* The option policy for the row just accepted; OFF is handled by
-   itl_completion_append_space(). */
+/* Check whether the spacing option allows a space after the accepted row.
+   itl_completion_append_space() handles OFF separately. */
 ITL_DEF bool
 itl_completion_space_follows(const char *name)
 {
@@ -12224,7 +12253,7 @@ itl_menu_append_row(itl_char_buf_t *b,
   }
 }
 
-/* Format the count shown while part of the list is out of view. */
+/* Format the count when only part of the list is visible. */
 ITL_DEF size_t
 itl_menu_format_summary(
     char *text, size_t capacity, size_t first, size_t last, size_t count)
@@ -12252,8 +12281,8 @@ itl_menu_append_dimmed_row(itl_char_buf_t *b, const char *text, size_t width)
   itl_char_buf_append_cstr(b, itl_color_sequence(ITL_HIGHLIGHT_RESET));
 }
 
-/* Picker rows use the native menu palette and clipping, but belong to the
-   minibuffer's hint area so resizing and erasing follow the editor frame. */
+/* Picker rows use the native menu palette and clipping. The minibuffer hint
+   area contains them so the editor frame controls resizing and erasing. */
 ITL_DEF void
 itl_picker_append_row(itl_char_buf_t *row,
                       const char     *text,
@@ -12405,8 +12434,8 @@ itl_picker_layout(size_t cols, size_t row_budget)
                           false, false);
   }
 
-  /* Empty rows are part of the bottom-aligned footer. Each owns only its
-     line: a clear-to-end-of-screen here would erase other cached rows. */
+  /* The bottom-aligned footer includes empty rows. Clear only this line:
+     clearing to the end of the screen would erase other cached rows. */
   if (itl_g_open_file_callback != NULL && itl_g_full_screen &&
       itl_g_hint_next_rows != 0) {
     size_t prefix = available_rows - itl_g_hint_next_rows;
@@ -12794,8 +12823,8 @@ itl_menu_geometry_of(const tl_completion *result,
                            : 0;
 
   if (result->is_path_search) {
-    /* Match widths change as results arrive; only the help and empty message
-       decide whether the fuzzy menu fits under the token. */
+    /* Match widths change as results arrive. Only the help and empty-list
+       message determine whether the fuzzy menu fits under the token. */
     needed_cols += sizeof(ITL_MENU_EMPTY_TEXT) - 1;
   } else if (result->count == 0) {
     needed_cols += empty_width;
@@ -14095,10 +14124,10 @@ itl_history_menu_gather(itl_le_t *le, tl_completion *result)
   return count > 0;
 }
 
-/* True when name opens with the typed token in either case, so the ghost of
-   its rest completes the name. A row matched elsewhere in its text, such as a
-   subsequence, would draw the typed bytes followed by a suffix that does not
-   continue them. token_start is a codepoint index. */
+/* Ghost text can complete the name when the typed token matches its prefix
+   regardless of case. If the token matches elsewhere, the suffix would not
+   continue the typed bytes. A subsequence match can have this problem.
+   token_start is a codepoint index. */
 ITL_DEF bool
 itl_menu_name_extends_token(const itl_le_t *le,
                             const char     *line_cstr,
@@ -14610,8 +14639,8 @@ itl_menu_best_tier(const tl_completion *base,
   return best;
 }
 
-/* Copy a span from the start of the token to end, in codepoints. Returns
-   false when the span is off the line or the bytes do not fit. */
+/* Copy the token span using codepoint indices. Return false if the span is
+   off the line or the bytes do not fit. */
 ITL_DEF bool
 itl_menu_token_text(const itl_le_t *le,
                     size_t          token_start,
@@ -15365,10 +15394,10 @@ itl_menu_gather_due(itl_le_t              *le,
   }
 }
 
-/* True when the next key starts a word or, in a list of paths, a component
-   after a separator. Its first byte selects what the source lists, such as a
-   dash for flags, a dollar for variables, or a dot for hidden files, so the
-   list gathered before it cannot answer it. */
+/* Check whether the next key starts a word or, for a path list, a component
+   after a separator. The first byte determines what the source lists, so the
+   previous list cannot answer the new query. For example, a dash selects
+   flags, a dollar sign selects variables, and a dot selects hidden files. */
 ITL_DEF bool
 itl_menu_opens_component(const itl_le_t      *le,
                          const tl_completion *result,
@@ -15393,7 +15422,7 @@ typedef enum
   ITL_MENU_PARENT_ASCENDED,
 } itl_menu_parent_action;
 
-/* Handle a path parent key without rewriting a root. */
+/* Navigate to the parent directory without rewriting a root. */
 ITL_DEF itl_menu_parent_action
 itl_menu_parent_path(itl_le_t              *le,
                      const tl_completion *result,
@@ -15408,7 +15437,7 @@ itl_menu_parent_path(itl_le_t              *le,
     return ITL_MENU_PARENT_UNUSED;
   }
 
-  /* A root can be typed inside a single pair of quotes. */
+  /* The user can enclose a root in a single pair of quotes. */
   if (path[0] == '\'' || path[0] == '"') {
     root_start = 1;
     if (root_end > root_start && path[root_end - 1] == path[0]) {
@@ -15456,8 +15485,7 @@ itl_menu_parent_path(itl_le_t              *le,
   return was_replaced ? ITL_MENU_PARENT_ASCENDED : ITL_MENU_PARENT_UNUSED;
 }
 
-/* A candidate that leaves the whole replacement span unchanged is not a
-   completion for Right to chain. */
+/* Right can chain a completion only if it changes the replacement span. */
 ITL_DEF bool
 itl_menu_candidate_changes_token(const itl_le_t      *le,
                                  const tl_completion *result,
@@ -15481,8 +15509,8 @@ itl_menu_candidate_changes_token(const itl_le_t      *le,
   return length != 0;
 }
 
-/* A missing candidate falls back to row 0 and a missing detail key to the
-   caller's current selection. */
+/* If the candidate is missing, use row 0. If the detail key is missing,
+   keep the caller's current selection. */
 ITL_DEF size_t
 itl_menu_find_row(const tl_completion *result, const char *key, bool is_detail)
 {
@@ -15510,7 +15538,7 @@ itl_menu_render(itl_le_t                    *le,
                 size_t                       window_start,
                 size_t                      *previewed)
 {
-  /* A resize invalidates the block the rows are measured against. */
+  /* After a resize, refresh the block before measuring the rows against it. */
   if (itl_g_tty_changed_size != 0) {
     itl_g_tty_should_refresh_text = true;
     itl_le_tty_refresh(le);
@@ -15631,18 +15659,18 @@ itl_menu_restart_rows(size_t *selected, size_t *window_start, size_t *previewed)
   *previewed    = (size_t) -1;
 }
 
-/* Run the candidate menu until the user accepts a candidate, dismisses it, or
-   presses a key the menu does not own. The down arrow steps forward, the up
-   arrow and shift tab step back, and Tab accepts. Ctrl-Enter accepts a word in
-   the TAB menu and lists the resulting draft. Right opens a directory or
-   chains a replacement, and otherwise moves the caret. Escape closes with the
-   current edit, while ctrl-g restores the line the menu opened on. Typing and
-   backspace narrow and widen the list in place, even when no rows match. Other
-   keys close the menu and then do their own work on the line. The returned
-   status is the one the caller must return, and it carries a
-   terminating key back to the host. The source holds everything that separates
-   one candidate list from another. original_line holds the line as the menu
-   opened on it, for ctrl-g to restore, or NULL when no copy could be made. */
+/* Run the menu until the user accepts a candidate, dismisses the menu, or
+   presses a key the menu does not handle. Down moves forward, Up and
+   Shift-Tab move back, and Tab accepts. In the TAB menu, Ctrl-Enter accepts
+   a word and lists completions for the resulting draft. Right opens a
+   directory or chains a replacement. Otherwise it moves the caret. Escape
+   closes the menu and keeps the current edit. Ctrl-G restores the original
+   line. Typing narrows the list and Backspace widens it even when no rows
+   match. Other keys close the menu before acting on the line. The caller must
+   return the menu status so the host receives the terminating key. The source
+   defines how each candidate list behaves. Ctrl-G uses original_line to
+   restore the line as it was when the menu opened. If the copy failed,
+   original_line is NULL. */
 ITL_DEF tl_status_code
 itl_completion_menu_loop(itl_le_t              *le,
                          const tl_completion   *initial,
@@ -15654,17 +15682,17 @@ itl_completion_menu_loop(itl_le_t              *le,
   size_t                selected                = 0;
   size_t                window_start            = 0;
   bool                  is_directory_navigation = false;
-  /* Only contiguous Ctrl-Right acceptances can be removed with Ctrl-Left. */
+  /* Ctrl-Left can undo only consecutive Ctrl-Right acceptances. */
   size_t accepted_starts[ITL_UNDO_STACK_DEPTH];
   size_t accepted_count = 0;
   size_t accepted_end   = 0;
 
-  /* The row the ghost was filled from. It starts outside the candidate range so
-     the first pass fills the preview, and a regather puts it back there. */
+  /* The index identifies the ghost preview's source row. An out-of-range
+     index forces a preview on the first pass and after each regather. */
   size_t previewed = (size_t) -1;
 
-  /* Typing and walking into a directory both edit the line, so ctrl-g puts
-     original_line back. */
+  /* Typing and entering a directory both edit the line. Ctrl-G restores
+     original_line. */
   size_t original_line_size = le->line->size;
   size_t original_cursor    = le->cursor_position;
   bool   has_original_line  = original_line != NULL;
@@ -15799,7 +15827,7 @@ itl_completion_menu_loop(itl_le_t              *le,
       previewed = (size_t) -1;
       continue;
     }
-    /* In fuzzy mode plain Enter takes a candidate, never the submit path. */
+    /* In fuzzy mode, plain Enter accepts a candidate without submitting. */
     if (is_path_search && key == TL_KEY_ENTER) key = TL_KEY_TAB;
     kind = (tl_key_kind) (key & TL_MASK_KEY);
     bool is_ctrl_enter =
@@ -15959,7 +15987,7 @@ itl_completion_menu_loop(itl_le_t              *le,
          kind == TL_KEY_KILL_LINE_BEFORE || kind == TL_KEY_LEFT ||
          kind == TL_KEY_HOME || kind == TL_KEY_END);
 
-    /* Query edits never cross into the directory being searched. */
+    /* Query edits stop at the search directory boundary. */
     if (is_query_edit) {
       itl_ghost_clear();
       bool   left_fuzzy_mode = false;
@@ -15971,7 +15999,7 @@ itl_completion_menu_loop(itl_le_t              *le,
                  le->cursor_position == result.path_query_start &&
                  result.path_query_start > result.token_start)
       {
-        /* The seeded root slash goes and the line keeps its dot. */
+        /* Erase the seeded root slash but keep the dot. */
         itl_le_erase(le, 1, true);
         result.token_end--;
         result.path_query_start = 0;
@@ -16559,7 +16587,7 @@ itl_completion_handle_tab(itl_le_t *le, tl_status_code *out_code)
     return true;
   }
 
-  /* a lone candidate can replace the token even when it does not extend it. */
+  /* A lone candidate can replace the token even when it does not extend it. */
   if (result.count == 1) {
     if (result.is_initial_insert) {
       result.token_end = result.token_start;
@@ -17507,8 +17535,8 @@ itl_le_mouse_scroll(itl_le_t *le)
   return true;
 }
 
-/* The index under a press or a drag of the first button on the input of the
-   full-screen layout. A report anywhere else has no index. */
+/* Find the input index when the user presses or drags the first mouse button
+   in the full-screen input area. Reports elsewhere have no index. */
 ITL_DEF bool
 itl_le_mouse_index(itl_le_t *le, size_t *index)
 {
@@ -17541,10 +17569,10 @@ itl_le_mouse_index(itl_le_t *le, size_t *index)
 /* Whether the last mouse report is a drag of the first button. */
 #define ITL_MOUSE_IS_DRAG() ((itl_g_mouse_button & 32u) != 0)
 
-/* Moves the caret to a press of the first button on the input of the
-   full-screen layout and scrolls the window for the wheel. A drag away from
-   the press opens the selection of the edit mode, the emacs selection or vi
-   visual mode. Any other report leaves the caret. */
+/* In the full-screen input area, pressing the first mouse button moves the
+   caret to that position. Dragging away from it starts an Emacs selection or
+   enters vi visual mode. The wheel scrolls the window. Other reports leave
+   the caret in place. */
 ITL_DEF tl_status_code
 itl_le_mouse(itl_le_t *le)
 {
@@ -18515,7 +18543,7 @@ itl_history_search(itl_le_t *le)
      entry. Any directional key moves off the newest match and clears it. */
   bool is_narrowable = false;
 
-  /* Reuse the clipped preview while the match and terminal width stay put. */
+  /* Reuse the clipped preview until the match or terminal width changes. */
   char   match_render[ITL_STRING_MAX_LEN];
   size_t match_bytes          = 0;
   size_t match_length         = 0;
@@ -20333,11 +20361,12 @@ itl_le_erase_selection(itl_le_t *le, size_t start, size_t end)
   itl_le_erase(le, end - start, false);
 }
 
-/* The emacs selection of the full-screen layout, from anchor to the caret.
-   Shift with a caret move and a drag of the first button grow it. Backspace
-   and Delete erase it, Ctrl-W kills it, Alt-W copies it, Alt-Q wraps its
-   lines, and typed text replaces it. Ctrl-G, a bare escape, or a caret move
-   without Shift leaves it, and any other key leaves it and runs. */
+/* In full-screen Emacs mode, the selection extends from the anchor to the
+   caret. Shift with a caret movement or a drag with the first mouse button
+   extends it. Backspace and Delete erase it, Ctrl-W kills it, Alt-W copies
+   it, Alt-Q wraps its lines, and typed text replaces it. Ctrl-G, Escape
+   alone, or a caret movement without Shift ends the selection. Any other key
+   ends the selection and performs its usual action. */
 ITL_DEF tl_status_code
 itl_emacs_selection_loop(itl_le_t *le, size_t anchor)
 {
@@ -21360,8 +21389,8 @@ itl_find_refresh(const itl_string_t *line, const char *text)
   itl_g_minibuffer_hint = itl_g_find_count_hint;
 }
 
-/* Steps to the next match, or the one before with is_backward. Empty text
-   takes the text of the last find first. */
+/* Step to the next match, or to the previous match if is_backward is true.
+   If the search text is empty, first reuse the previous search text. */
 ITL_DEF void
 itl_find_step(const itl_string_t *line,
               char               *text,
@@ -21413,7 +21442,7 @@ ITL_DEF bool
 itl_picker_insert_at(itl_le_t *le, const char *path, size_t start, size_t end);
 
 /* Prepare the live query without changing the buffer or the search text.
-   Return whether the query as drawn on the input line changed. */
+   Return whether the input line shows a different query. */
 ITL_DEF bool
 itl_picker_preview(itl_le_t            *le,
                    const itl_string_t  *original,
@@ -21474,6 +21503,7 @@ itl_picker_preview(itl_le_t            *le,
   if (fit == room && drawn == itl_visible_width(text, text_length)) {
     tl_completion typed = *paths;
     typed.token_start   = itl_g_picker_query_start;
+    typed.token_end     = le->cursor_position;
     itl_menu_ghost_preview(le, &typed, itl_g_minibuffer_path_selected);
   } else {
     itl_ghost_clear();
@@ -21483,8 +21513,8 @@ itl_picker_preview(itl_le_t            *le,
          previous_query_start != itl_g_picker_query_start;
 }
 
-/* Discovery changes the rows below the input, not the input itself. Leave
-   the shell prompts in place, even when a growing list scrolls the terminal. */
+/* As matches arrive, only the rows below the input change. Keep the shell
+   prompts in place even if the growing list scrolls the terminal. */
 ITL_DEF void
 itl_picker_refresh_rows(void)
 {
