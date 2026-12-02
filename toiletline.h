@@ -187,7 +187,7 @@ typedef enum
   TL_KEY_SAVE,
   /* A disambiguated Ctrl-I or Ctrl-X i. */
   TL_KEY_HOVER,
-  /* An SGR mouse report. */
+  /* A mouse report of the full-screen layout. */
   TL_KEY_MOUSE,
   /* Alt-U, Alt-L, and Alt-C change the case of the next word. */
   TL_KEY_UPCASE_WORD,
@@ -1188,69 +1188,10 @@ ITL_DEF ITL_THREAD_LOCAL bool itl_g_entered_raw_mode = false;
 /* The layout of tl_set_full_screen. */
 ITL_DEF ITL_THREAD_LOCAL bool itl_g_full_screen = false;
 
-/* SGR button, drag and wheel reports. Only completion needs hover. */
+/* SGR mouse reports of presses, releases, drags, and the wheel, turned on with
+   the full-screen layout. */
 #define ITL_MOUSE_ON  "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
 #define ITL_MOUSE_OFF "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
-#define ITL_MOUSE_HOVER_ON  "\x1b[?1003h"
-#define ITL_MOUSE_HOVER_OFF "\x1b[?1003l"
-
-typedef enum {
-  ITL_MOUSE_CONTEXT_OFF,
-  ITL_MOUSE_CONTEXT_PROMPT,
-  ITL_MOUSE_CONTEXT_MENU
-} itl_mouse_context;
-
-ITL_DEF ITL_THREAD_LOCAL bool itl_g_prompt_mouse_is_active = false;
-ITL_DEF ITL_THREAD_LOCAL bool itl_g_menu_mouse_is_active   = false;
-ITL_DEF ITL_THREAD_LOCAL itl_mouse_context itl_g_mouse_context =
-    ITL_MOUSE_CONTEXT_OFF;
-/* CPR has no request ID. Keep at most one outstanding, even across context
-   switches. A superseded reply is drained, never applied to a new frame. */
-ITL_DEF ITL_THREAD_LOCAL bool itl_g_mouse_cpr_is_pending = false;
-ITL_DEF ITL_THREAD_LOCAL bool itl_g_mouse_cpr_is_stale   = false;
-ITL_DEF ITL_THREAD_LOCAL size_t itl_g_mouse_caret_row  = 0;
-ITL_DEF ITL_THREAD_LOCAL size_t itl_g_mouse_frame_rows = 0;
-
-ITL_DEF void
-itl_mouse_forget_frame(void)
-{
-  itl_g_mouse_caret_row = 0;
-  itl_g_mouse_frame_rows = 0;
-  itl_g_mouse_cpr_is_stale = itl_g_mouse_cpr_is_pending;
-}
-
-ITL_DEF int
-itl_term_supports_decorations(void);
-
-ITL_DEF void
-itl_set_mouse_context(itl_mouse_context context)
-{
-  /* _getch does not use the POSIX queue that demultiplexes cursor replies. */
-#if defined ITL_WIN32
-  context = ITL_MOUSE_CONTEXT_OFF;
-#endif
-  if (!itl_g_entered_raw_mode || itl_g_full_screen ||
-      (context == ITL_MOUSE_CONTEXT_PROMPT && !itl_g_prompt_mouse_is_active) ||
-      (context != ITL_MOUSE_CONTEXT_OFF && !itl_term_supports_decorations()))
-    context = ITL_MOUSE_CONTEXT_OFF;
-
-  if (context == itl_g_mouse_context) return;
-  itl_mouse_forget_frame();
-  if (itl_g_menu_mouse_is_active)
-    (void) itl_tty_write_all(ITL_MOUSE_HOVER_OFF, sizeof(ITL_MOUSE_HOVER_OFF) - 1);
-  if (context == ITL_MOUSE_CONTEXT_OFF) {
-    (void) itl_tty_write_all(ITL_MOUSE_OFF, sizeof(ITL_MOUSE_OFF) - 1);
-  } else {
-    /* Restore base tracking after resetting 1003. Some terminals keep only
-       one mode; others (notably Termux) implement 1000 but not 1003. */
-    (void) itl_tty_write_all(ITL_MOUSE_ON, sizeof(ITL_MOUSE_ON) - 1);
-    if (context == ITL_MOUSE_CONTEXT_MENU)
-      (void) itl_tty_write_all(ITL_MOUSE_HOVER_ON, sizeof(ITL_MOUSE_HOVER_ON) - 1);
-  }
-  itl_g_mouse_context = context;
-  itl_g_menu_mouse_is_active = context == ITL_MOUSE_CONTEXT_MENU;
-}
-
 /* Set while the host lets the interrupt key raise a signal, so raw mode entered
    again meanwhile, such as after a program run in the middle, keeps it. */
 ITL_DEF ITL_THREAD_LOCAL bool itl_g_signal_keys_enabled = false;
@@ -1455,7 +1396,6 @@ tl_enter_raw_mode(void)
 #endif
   itl_set_extended_keys_active(itl_g_extended_keys_enabled &&
                                !itl_g_signal_keys_enabled);
-  itl_set_mouse_context(ITL_MOUSE_CONTEXT_PROMPT);
 
   return TL_SUCCESS;
 }
@@ -1471,7 +1411,6 @@ tl_exit_raw_mode(void)
 
   /* The terminal requests are withdrawn even when the mode cannot be restored,
      so a failed exit leaves no key reporting behind for the next program. */
-  itl_set_mouse_context(ITL_MOUSE_CONTEXT_OFF);
   did_restore_mode = itl_exit_raw_mode_impl();
 
 #if defined ITL_POSIX
@@ -1505,10 +1444,6 @@ tl_restore_terminal_for_exit(void)
 
   written = write(STDOUT_FILENO, withdraw, itl_g_extended_keys_active
       ? sizeof(withdraw) - 1 : sizeof("\x1b[?2004l") - 1);
-  if (itl_g_menu_mouse_is_active)
-    written = write(STDOUT_FILENO, ITL_MOUSE_HOVER_OFF, sizeof(ITL_MOUSE_HOVER_OFF) - 1);
-  if (itl_g_mouse_context != ITL_MOUSE_CONTEXT_OFF)
-    written = write(STDOUT_FILENO, ITL_MOUSE_OFF, sizeof(ITL_MOUSE_OFF) - 1);
   if (itl_g_full_screen) {
     written = write(STDOUT_FILENO, ITL_MOUSE_OFF, sizeof(ITL_MOUSE_OFF) - 1);
     written = write(STDOUT_FILENO, "\x1b[?1049l", 8);
@@ -1931,34 +1866,10 @@ itl_queue_escape_tail(uint8_t *first_byte)
 
   itl_g_key_queue_length = length;
 }
-
-ITL_DEF void
-itl_mouse_receive_cpr(size_t row, size_t column);
-
-/* Inspect only a sequence the normal input decoder already collected. */
-ITL_DEF bool
-itl_mouse_take_queued_cpr(void)
-{
-  const uint8_t *q = itl_g_key_queue;
-  size_t n = itl_g_key_queue_length, i = 1;
-  unsigned row = 0, col = 0;
-  if (!itl_g_mouse_cpr_is_pending || n < 5 || q[0] != '[' || q[n-1] != 'R')
-    return false;
-  while (i < n && q[i] >= '0' && q[i] <= '9' && row <= 65535u)
-    row = row * 10 + (unsigned)(q[i++] - '0');
-  if (i >= n || q[i++] != ';') return false;
-  while (i < n && q[i] >= '0' && q[i] <= '9' && col <= 65535u)
-    col = col * 10 + (unsigned)(q[i++] - '0');
-  if (i != n-1 || row == 0 || col == 0) return false;
-  itl_g_key_queue_length = 0;
-  itl_mouse_receive_cpr(row, col);
-  return true;
-}
 #endif /* ITL_POSIX */
 
-/* -1 for EOF/error, 0 for a consumed terminal reply, 1 for a key byte. */
-ITL_DEF int
-itl_read_input_event(uint8_t *buffer)
+ITL_DEF bool
+ITL_READ_BYTE(uint8_t *buffer)
 {
   uint8_t byte;
   if (itl_g_pushback_byte != -1) {
@@ -1972,26 +1883,14 @@ itl_read_input_event(uint8_t *buffer)
     return true;
   }
 
-  ITL_TRY(itl_read_tty_byte(&byte), return -1);
+  ITL_TRY(itl_read_tty_byte(&byte), return false);
 #if defined ITL_POSIX
   if (byte == 0x1B) {
     itl_queue_escape_tail(&byte);
-    if (byte == 27 && !itl_g_is_reading_paste && itl_mouse_take_queued_cpr())
-      return 0;
   }
 #endif /* ITL_POSIX */
   ITL_PTR_ASSIGN(buffer, byte);
   return true;
-}
-
-ITL_DEF bool
-ITL_READ_BYTE(uint8_t *buffer)
-{
-  int result;
-  do {
-    result = itl_read_input_event(buffer);
-  } while (result == 0);
-  return result > 0;
 }
 
 #define ITL_TRY_READ_BYTE(buffer, expr) ITL_TRY(ITL_READ_BYTE(buffer), expr)
@@ -4838,6 +4737,9 @@ ITL_DEF ITL_THREAD_LOCAL size_t         itl_g_frame_batch_depth = 0;
 #define ITL_SYNC_UPDATE_BEGIN "\x1b[?2026h"
 #define ITL_SYNC_UPDATE_END   "\x1b[?2026l"
 
+ITL_DEF int
+itl_term_supports_decorations(void);
+
 ITL_DEF bool
 itl_frame_batch_is_synchronized(void)
 {
@@ -6318,8 +6220,6 @@ ITL_DEF ITL_THREAD_LOCAL const tl_completion *itl_g_minibuffer_paths = NULL;
 ITL_DEF ITL_THREAD_LOCAL size_t itl_g_minibuffer_path_selected       = 0;
 ITL_DEF ITL_THREAD_LOCAL size_t itl_g_picker_window_start            = 0;
 ITL_DEF ITL_THREAD_LOCAL size_t itl_g_picker_anchor                  = 0;
-ITL_DEF ITL_THREAD_LOCAL size_t itl_g_picker_header_rows             = 0;
-ITL_DEF ITL_THREAD_LOCAL size_t itl_g_picker_candidate_rows          = 0;
 ITL_DEF ITL_THREAD_LOCAL size_t itl_g_picker_query_start             = 0;
 ITL_DEF ITL_THREAD_LOCAL size_t itl_g_picker_color_start             = 0;
 ITL_DEF ITL_THREAD_LOCAL size_t itl_g_picker_color_end               = 0;
@@ -6955,104 +6855,6 @@ itl_merge_visual_spans(const tl_highlight_span *syntax,
 ITL_DEF ITL_THREAD_LOCAL size_t itl_g_tty_prev_rows = 1;
 ITL_DEF ITL_THREAD_LOCAL size_t itl_g_tty_prev_cols = 1;
 
-/* The terminal knows the screen row after painting scrolls it. Keep a
-   confirmed origin across same-height repaints, not growth, resize or wake. */
-ITL_DEF ITL_THREAD_LOCAL ptrdiff_t itl_g_mouse_row_offset = 0;
-ITL_DEF ITL_THREAD_LOCAL size_t itl_g_mouse_first = 0;
-ITL_DEF ITL_THREAD_LOCAL size_t itl_g_mouse_left = 0;
-ITL_DEF ITL_THREAD_LOCAL size_t itl_g_mouse_width = 0;
-ITL_DEF ITL_THREAD_LOCAL size_t itl_g_mouse_bottom_extent = 0;
-ITL_DEF ITL_THREAD_LOCAL size_t itl_g_mouse_relative_caret = 0;
-
-ITL_DEF void
-itl_mouse_query_caret(void)
-{
-  if (itl_g_mouse_context == ITL_MOUSE_CONTEXT_OFF || !itl_g_mouse_frame_rows)
-    return;
-  itl_g_mouse_cpr_is_pending = true;
-  itl_g_mouse_cpr_is_stale = false;
-  /* Order DSR after the bytes that park the caret, even inside a batch. */
-  if (itl_g_frame_batch.size != 0)
-    itl_char_buf_append_cstr(&itl_g_frame_batch, "\x1b[6n");
-  else
-    (void) itl_tty_write_all("\x1b[6n", 4);
-}
-
-ITL_DEF void
-itl_mouse_frame(ptrdiff_t offset, size_t first, size_t count, size_t left,
-                size_t width, size_t bottom_extent)
-{
-  if (itl_g_mouse_context == ITL_MOUSE_CONTEXT_OFF) return;
-  if (itl_g_mouse_frame_rows == 0 ||
-      itl_g_mouse_relative_caret != itl_g_le_prev_cursor_row ||
-      itl_g_mouse_bottom_extent < bottom_extent)
-    itl_mouse_forget_frame();
-  itl_g_mouse_row_offset = offset;
-  itl_g_mouse_first = first;
-  itl_g_mouse_frame_rows = count;
-  itl_g_mouse_left = left;
-  itl_g_mouse_width = width;
-  itl_g_mouse_relative_caret = itl_g_le_prev_cursor_row;
-  itl_g_mouse_bottom_extent = bottom_extent;
-  if (!itl_g_mouse_caret_row && !itl_g_mouse_cpr_is_pending)
-    itl_mouse_query_caret();
-}
-
-#if defined ITL_POSIX
-ITL_DEF void
-itl_mouse_receive_cpr(size_t row, size_t column)
-{
-  itl_g_mouse_cpr_is_pending = false;
-  if (itl_g_mouse_cpr_is_stale) {
-    itl_mouse_query_caret();
-  } else if (row <= itl_g_tty_prev_rows && column <= itl_g_tty_prev_cols) {
-    itl_g_mouse_caret_row = row;
-  }
-}
-#endif
-
-ITL_DEF size_t
-itl_mouse_target(void)
-{
-  if (!itl_g_mouse_caret_row || itl_g_tty_changed_size ||
-      itl_g_mouse_row == 0 || itl_g_mouse_row > itl_g_tty_prev_rows ||
-      itl_g_mouse_column <= itl_g_mouse_left ||
-      itl_g_mouse_column > itl_g_tty_prev_cols ||
-      itl_g_mouse_column - itl_g_mouse_left > itl_g_mouse_width)
-    return SIZE_MAX;
-  ptrdiff_t delta = (ptrdiff_t) itl_g_mouse_row - (ptrdiff_t) itl_g_mouse_caret_row
-                    - itl_g_mouse_row_offset;
-  if (delta < 0 || (size_t) delta >= itl_g_mouse_frame_rows) return SIZE_MAX;
-  return itl_g_mouse_first + (size_t) delta;
-}
-
-/* Only a press on the row already armed by the pointer becomes Tab. The
-   keyboard's initial selection, release, and wheel never accept a row. */
-ITL_DEF int
-itl_mouse_menu_key(size_t count, size_t *selected, size_t *armed)
-{
-  if (!itl_g_menu_mouse_is_active || !itl_g_mouse_is_press) return TL_KEY_MOUSE;
-  if (itl_g_mouse_button == 64 || itl_g_mouse_button == 65) {
-    *armed = SIZE_MAX;
-    if (itl_g_mouse_button == 64 && *selected > 0) --*selected;
-    if (itl_g_mouse_button == 65 && *selected + 1 < count) ++*selected;
-    return TL_KEY_MOUSE;
-  }
-  if (itl_g_mouse_button == 0 || itl_g_mouse_button == 35) {
-    size_t target = itl_mouse_target();
-    if (target >= count) {
-      *armed = SIZE_MAX;
-    } else if (itl_g_mouse_button == 0 && *selected == target && *armed == target) {
-      *armed = SIZE_MAX;
-      return TL_KEY_TAB;
-    } else {
-      *selected = *armed = target;
-    }
-  }
-  return TL_KEY_MOUSE;
-}
-
-
 #if defined ITL_WIN32
 /* The console has no SIGWINCH, so a resize is found by polling the size and
    comparing it to the previous render. Best effort, used to redraw the line
@@ -7240,7 +7042,6 @@ ITL_DEF ITL_THREAD_LOCAL size_t  itl_g_row_cache_flush_count = 0;
 ITL_DEF void
 itl_le_invalidate_prev_frame(void)
 {
-  itl_mouse_forget_frame();
   itl_g_row_cache_count               = 0;
   itl_g_row_cache_flush_count         = itl_g_flush_count - 1;
   itl_g_le_prev_total_rows            = 1;
@@ -9474,24 +9275,6 @@ itl_le_tty_refresh(itl_le_t *le)
     }
   }
 
-#if defined ITL_POSIX
-  if (is_drawn && itl_g_mouse_context == ITL_MOUSE_CONTEXT_PROMPT &&
-      !itl_g_hint_is_closed && itl_g_minibuffer_label == NULL &&
-      itl_g_minibuffer_paths == NULL)
-  {
-    /* Committed geometry excludes the hints and counts from the top of the
-       viewport. Rows above the last row of a multiline prompt have no input. */
-    size_t first = ITL_MAX(itl_g_view_top_row, le->prompt_rows);
-    size_t skip  = first - itl_g_view_top_row;
-    size_t count = itl_g_le_prev_total_rows;
-    ptrdiff_t offset =
-        (ptrdiff_t) skip - (ptrdiff_t) (itl_g_le_prev_cursor_row - 1);
-    itl_mouse_frame(offset, first, count > skip ? count - skip : 0, 0,
-                    itl_g_tty_prev_cols, count - itl_g_le_prev_cursor_row +
-                                             itl_g_hint_shown_rows);
-  }
-#endif
-
   return is_drawn;
 }
 
@@ -9548,7 +9331,6 @@ itl_le_tty_refresh_frame(itl_le_t *le)
      branch would swallow the resize, record the new size, and leave the stale
      row counts against a reflowed screen. */
   if (is_resize) {
-    itl_mouse_forget_frame();
     itl_g_tty_should_refresh_text = true;
   }
 
@@ -10545,11 +10327,9 @@ tl_set_full_screen(int enabled)
   bool is_enabled = enabled != 0;
 
   if (is_enabled != itl_g_full_screen) {
-    itl_set_mouse_context(ITL_MOUSE_CONTEXT_OFF);
     itl_tty_write_mouse_mode(is_enabled);
   }
   itl_g_full_screen         = is_enabled;
-  if (!is_enabled) itl_set_mouse_context(ITL_MOUSE_CONTEXT_PROMPT);
   itl_g_footer_rows         = ITL_FOOTER_ROWS_MIN;
   itl_g_footer_shows_status = true;
 }
@@ -11016,9 +10796,6 @@ itl_le_tty_draw_transient(itl_le_t *le)
 ITL_DEF tl_status_code
 itl_le_finish_input(itl_le_t *le, tl_status_code code)
 {
-  /* Final repaint belongs to scrollback. Do not solicit a cursor report that
-     could arrive on the next foreground program's stdin. */
-  itl_set_mouse_context(ITL_MOUSE_CONTEXT_OFF);
   if (itl_g_tty_did_skip_frame) {
     itl_le_prepare_full_frame();
     itl_le_tty_refresh(le);
@@ -12477,7 +12254,7 @@ itl_menu_append_dimmed_row(itl_char_buf_t *b, const char *text, size_t width)
 
 /* Picker rows use the native menu palette and clipping, but belong to the
    minibuffer's hint area so resizing and erasing follow the editor frame. */
-ITL_DEF bool
+ITL_DEF void
 itl_picker_append_row(itl_char_buf_t *row,
                       const char     *text,
                       const char     *sgr,
@@ -12501,11 +12278,10 @@ itl_picker_append_row(itl_char_buf_t *row,
     itl_char_buf_append_cstr(row, itl_menu_selected_inner_margin());
   }
   if (*sgr != '\0') itl_char_buf_append_cstr(row, ITL_HIGHLIGHT_RESET);
-  if (row->size >= sizeof(itl_g_hint_next) - itl_g_hint_next_len) return false;
+  if (row->size >= sizeof(itl_g_hint_next) - itl_g_hint_next_len) return;
   memcpy(itl_g_hint_next + itl_g_hint_next_len, row->data, row->size);
   itl_g_hint_next_len += row->size;
   ++itl_g_hint_next_rows;
-  return true;
 }
 
 ITL_DEF void
@@ -12564,7 +12340,6 @@ itl_picker_layout(size_t cols, size_t row_budget)
   bool   has_query = itl_g_picker_footer_query != NULL;
 
   itl_g_picker_footer_row = 0;
-  itl_g_picker_header_rows = itl_g_picker_candidate_rows = 0;
   row_budget = ITL_MIN(row_budget, itl_picker_max_rows());
   if (width == 0 || row_budget == 0) {
     return;
@@ -12598,7 +12373,6 @@ itl_picker_layout(size_t cols, size_t row_budget)
   if (has_query) {
     itl_picker_append_query_row(row, width);
   }
-  itl_g_picker_header_rows = itl_g_hint_next_rows;
 
   for (index = itl_g_picker_window_start; index < end; ++index) {
     const char *name        = itl_picker_row_name(paths, index);
@@ -12608,11 +12382,7 @@ itl_picker_layout(size_t cols, size_t row_budget)
                                   ? itl_color_sequence(itl_menu_directory_sgr())
                                   : "";
 
-    /* A long row may not fit the hint buffer. Only the contiguous prefix of
-       rows actually drawn has the one-row-per-candidate mouse mapping. */
-    if (itl_picker_append_row(row, name, sgr, width, true, is_selected) &&
-        index - itl_g_picker_window_start == itl_g_picker_candidate_rows)
-      ++itl_g_picker_candidate_rows;
+    itl_picker_append_row(row, name, sgr, width, true, is_selected);
   }
 
   if (row_budget != 0 && paths->count == 0 && !show_summary) {
@@ -13169,7 +12939,6 @@ itl_menu_draw(const tl_completion     *result,
   int             is_file_description = 0;
 
   if (layout.candidate_rows == 0) {
-    if (itl_g_menu_mouse_is_active) itl_mouse_forget_frame();
     return window_start;
   }
 
@@ -13483,10 +13252,6 @@ itl_menu_draw(const tl_completion     *result,
   } else {
     itl_menu_close_area(b, drawn_rows > 0 ? move_down + drawn_rows - 1
                                           : move_down);
-    if (itl_g_menu_mouse_is_active)
-      itl_mouse_frame((ptrdiff_t)(move_down + first_body_row), window_start,
-                      window_end - window_start, anchor, ITL_MIN(box_cols, row_cols),
-                      move_down + drawn_rows - 1);
   }
   itl_frame_batch_end();
 
@@ -13702,22 +13467,6 @@ itl_le_wait_for_input(itl_le_t *le, bool should_return_on_redraw)
       return ITL_WAIT_IDLE;
     }
     if (!is_idle_due) {
-      if (itl_g_mouse_cpr_is_pending && itl_g_pushback_byte < 0 &&
-          itl_g_key_queue_index == itl_g_key_queue_length) {
-        uint8_t byte;
-        int event = itl_read_input_event(&byte);
-        if (event < 0) return ITL_WAIT_FAILED;
-        if (event == 0) {
-          /* A trailing reply can be the pending byte that made the last
-             insertion defer its repaint. No key will follow to flush it. */
-          if (itl_g_tty_did_skip_frame && !itl_input_is_pending()) {
-            itl_le_prepare_full_frame();
-            itl_le_tty_refresh(le);
-          }
-          continue;
-        }
-        itl_g_pushback_byte = byte;
-      }
       return ITL_WAIT_KEY;
     }
     itl_idle_run(le);
@@ -15905,7 +15654,6 @@ itl_completion_menu_loop(itl_le_t              *le,
   size_t                selected                = 0;
   size_t                window_start            = 0;
   bool                  is_directory_navigation = false;
-  size_t mouse_armed = SIZE_MAX;
   /* Only contiguous Ctrl-Right acceptances can be removed with Ctrl-Left. */
   size_t accepted_starts[ITL_UNDO_STACK_DEPTH];
   size_t accepted_count = 0;
@@ -15968,7 +15716,6 @@ itl_completion_menu_loop(itl_le_t              *le,
       return TL_ERROR;
     }
     if (wait_outcome == ITL_WAIT_REDRAW) {
-      mouse_armed = SIZE_MAX;
       continue;
     }
     if (wait_outcome == ITL_WAIT_IDLE) {
@@ -15994,7 +15741,6 @@ itl_completion_menu_loop(itl_le_t              *le,
         if (result.path_row_id == NULL || !has_ids ||
             result.path_row_id(selected) != held_id)
         {
-          mouse_armed = SIZE_MAX;
           selected  = result.path_row_of != NULL
                           ? result.path_row_of(held_id, selected)
                           : 0;
@@ -16015,7 +15761,6 @@ itl_completion_menu_loop(itl_le_t              *le,
         }
         continue;
       }
-      mouse_armed = SIZE_MAX;
       itl_menu_gather_due(le, source, &state, &result);
       itl_menu_restart_rows(&selected, &window_start, &previewed);
       continue;
@@ -16030,16 +15775,6 @@ itl_completion_menu_loop(itl_le_t              *le,
 
     is_escape = byte == 27;
     key       = itl_esc_parse(byte);
-    if (key == TL_KEY_MOUSE && !itl_g_full_screen) {
-      size_t previous = selected;
-      key = itl_mouse_menu_key(result.count, &selected, &mouse_armed);
-      if (key == TL_KEY_MOUSE) {
-        should_draw_menu = selected != previous;
-        continue;
-      }
-    } else {
-      mouse_armed = SIZE_MAX;
-    }
     if (source->should_submit_on_enter &&
         (key == TL_KEY_FIND_FILE || key == (TL_KEY_TAB | TL_MOD_CTRL)))
     {
@@ -16050,7 +15785,6 @@ itl_completion_menu_loop(itl_le_t              *le,
       itl_g_menu_search_input = false;
       itl_frame_batch_end();
       if (!itl_g_full_screen) itl_hint_release();
-      itl_set_mouse_context(ITL_MOUSE_CONTEXT_OFF);
 #if defined ITL_POSIX
       bool kept_modifiers = itl_g_keep_menu_modifiers;
       itl_g_keep_menu_modifiers = false;
@@ -16062,7 +15796,6 @@ itl_completion_menu_loop(itl_le_t              *le,
       if (!itl_g_full_screen) itl_hint_hold(le);
       itl_frame_batch_begin();
       if (!was_escaped) return status;
-      itl_set_mouse_context(ITL_MOUSE_CONTEXT_MENU);
       previewed = (size_t) -1;
       continue;
     }
@@ -16597,7 +16330,6 @@ itl_completion_menu_loop(itl_le_t              *le,
     }
 
     itl_undo_close_insert_run();
-    itl_set_mouse_context(ITL_MOUSE_CONTEXT_PROMPT);
     return itl_le_key_handle(le, key);
   }
 
@@ -16624,10 +16356,7 @@ itl_completion_menu_run(itl_le_t              *le,
   /* A copy that cannot be allocated leaves ctrl-g to cancel in place. */
   original_line = itl_string_acquire_cstr(le->line, storage, sizeof(storage));
   itl_frame_batch_begin();
-  itl_set_mouse_context(source->should_submit_on_enter ? ITL_MOUSE_CONTEXT_MENU
-                                                      : ITL_MOUSE_CONTEXT_OFF);
   status = itl_completion_menu_loop(le, initial, source, original_line);
-  itl_set_mouse_context(ITL_MOUSE_CONTEXT_PROMPT);
   if (itl_g_menu_search_input) {
     itl_g_menu_search_input       = false;
     itl_g_tty_should_refresh_text = true;
@@ -17747,7 +17476,7 @@ itl_le_mouse_scroll(itl_le_t *le)
   itl_le_metrics_t m;
   size_t           view_rows, last_top, view_top, row;
 
-  if (!itl_g_full_screen || (itl_g_mouse_button & 64u) == 0) {
+  if ((itl_g_mouse_button & 64u) == 0) {
     return false;
   }
 
@@ -17778,38 +17507,30 @@ itl_le_mouse_scroll(itl_le_t *le)
   return true;
 }
 
-/* A prompt maps absolute mouse rows through its reported caret position;
-   the full-screen layout starts below a fixed title. */
+/* The index under a press or a drag of the first button on the input of the
+   full-screen layout. A report anywhere else has no index. */
 ITL_DEF bool
 itl_le_mouse_index(itl_le_t *le, size_t *index)
 {
-  size_t cols = itl_g_tty_prev_cols > 0 ? itl_g_tty_prev_cols : 80;
-  size_t row, column;
+  size_t           cols = itl_g_tty_prev_cols > 0 ? itl_g_tty_prev_cols : 80;
+  size_t           top  = 1 + itl_full_screen_title_rows();
+  itl_le_metrics_t m;
+  size_t           row, column;
 
-  if (!itl_g_mouse_is_press || (itl_g_mouse_button & (3u | 64u)) != 0) {
+  if (!itl_g_full_screen || !itl_g_mouse_is_press ||
+      (itl_g_mouse_button & (3u | 64u)) != 0 || itl_g_mouse_row < top ||
+      itl_g_mouse_row - top >= itl_le_view_rows(itl_g_tty_prev_rows))
+  {
     return false;
   }
-  if (itl_g_full_screen) {
-    size_t top = 1 + itl_full_screen_title_rows();
-    if (itl_g_mouse_row < top ||
-        itl_g_mouse_row - top >= itl_le_view_rows(itl_g_tty_prev_rows)) {
-      return false;
-    }
-    itl_le_metrics_t m = itl_le_compute_metrics(le, cols);
-    row = itl_g_view_top_row + (itl_g_mouse_row - top);
-    row = ITL_MAX(row, le->prompt_rows);
-    row = ITL_MIN(row, m.total_rows - 1);
-  } else {
-#if defined ITL_POSIX
-    if (itl_g_mouse_context != ITL_MOUSE_CONTEXT_PROMPT ||
-        itl_g_tty_did_skip_frame || itl_g_tty_changed_size) {
-      return false;
-    }
-    row = itl_mouse_target();
-    if (row == SIZE_MAX) return false;
-#else
-    return false;
-#endif
+
+  m   = itl_le_compute_metrics(le, cols);
+  row = itl_g_view_top_row + (itl_g_mouse_row - top);
+  if (row < le->prompt_rows) {
+    row = le->prompt_rows;
+  }
+  if (row >= m.total_rows) {
+    row = m.total_rows - 1;
   }
   column = itl_g_mouse_column > 0 ? itl_g_mouse_column - 1 : 0;
   *index = itl_le_index_at_visual(le, cols, row, column);
@@ -17820,19 +17541,17 @@ itl_le_mouse_index(itl_le_t *le, size_t *index)
 /* Whether the last mouse report is a drag of the first button. */
 #define ITL_MOUSE_IS_DRAG() ((itl_g_mouse_button & 32u) != 0)
 
-/* Move to a click, or extend it into the current edit mode's selection.
-   Only the full-screen layout also scrolls its viewport on wheel events. */
+/* Moves the caret to a press of the first button on the input of the
+   full-screen layout and scrolls the window for the wheel. A drag away from
+   the press opens the selection of the edit mode, the emacs selection or vi
+   visual mode. Any other report leaves the caret. */
 ITL_DEF tl_status_code
 itl_le_mouse(itl_le_t *le)
 {
   size_t index;
 
   itl_g_tty_should_refresh_text = false;
-  if (!itl_g_mouse_is_press) {
-    itl_g_mouse_anchor = SIZE_MAX;
-    return TL_SUCCESS;
-  }
-  if (itl_le_mouse_scroll(le)) {
+  if (!itl_g_full_screen || !itl_g_mouse_is_press || itl_le_mouse_scroll(le)) {
     return TL_SUCCESS;
   }
   if (!itl_le_mouse_index(le, &index)) {
@@ -17843,15 +17562,13 @@ itl_le_mouse(itl_le_t *le)
     return TL_SUCCESS;
   }
 
-  if (ITL_MOUSE_IS_DRAG() && itl_g_mouse_anchor > le->line->length) {
-    return TL_SUCCESS;
-  }
   le->cursor_position = index;
   if (!ITL_MOUSE_IS_DRAG()) {
     itl_g_mouse_anchor = index;
     return TL_SUCCESS;
   }
-  if (index == itl_g_mouse_anchor) {
+  /* An edit since the press can leave the anchor past the end of the line. */
+  if (index == itl_g_mouse_anchor || itl_g_mouse_anchor > le->line->length) {
     return TL_SUCCESS;
   }
 
@@ -18246,7 +17963,6 @@ itl_le_key_handle_bounded(itl_le_t *le, int esc, size_t delete_limit)
 
   case TL_KEY_CLEAR: {
     itl_char_buf_t *b = &itl_g_char_buffer;
-    itl_mouse_forget_frame();
     ITL_TTY_GOTO_HOME(b);
     ITL_TTY_ERASE_SCREEN(b);
     ITL_CHAR_BUF_DUMP(b);
@@ -20283,9 +19999,8 @@ itl_vi_visual_loop(itl_le_t *le, bool is_linewise, size_t anchor)
         continue;
       }
       itl_modal_leave(le, TL_EDIT_MODE_VI_COMMAND, false);
-      itl_g_mouse_anchor = le->cursor_position = index;
-      itl_vi_clamp_command_cursor(le);
-      return TL_SUCCESS;
+      itl_le_tty_refresh(le);
+      return itl_le_key_handle(le, key);
     }
 
     default: break;
@@ -20689,9 +20404,7 @@ itl_emacs_selection_loop(itl_le_t *le, size_t anchor)
       }
       itl_g_emacs_selection_active = false;
       itl_search_spans_clear();
-      itl_g_mouse_anchor = le->cursor_position = index;
-      itl_g_tty_should_refresh_text = true;
-      return TL_SUCCESS;
+      return itl_le_mouse(le);
     }
 
     itl_g_emacs_selection_active = false;
@@ -21936,10 +21649,6 @@ itl_minibuffer_read(itl_le_t       *le,
   size_t   picker_flush_count        = 0;
   itl_char_buf_t shown_ghost         = ITL_ZERO_INIT;
   uint8_t  byte;
-#if defined ITL_POSIX
-  size_t mouse_armed = SIZE_MAX;
-  if (is_shell_picker) itl_set_mouse_context(ITL_MOUSE_CONTEXT_MENU);
-#endif
 
   text[0] = '\0';
   if (is_file_browser && text_size >= sizeof("./")) {
@@ -21991,14 +21700,6 @@ itl_minibuffer_read(itl_le_t       *le,
           held_id != 0 && paths.path_row_of != NULL
               ? paths.path_row_of(held_id, selected)
               : 0;
-#if defined ITL_POSIX
-      /* Discovery can replace the path at an armed index between taps. */
-      if (mouse_armed != SIZE_MAX &&
-          (held_id == 0 || mouse_armed != itl_g_minibuffer_path_selected ||
-           mouse_armed >= paths.count || paths.path_row_id == NULL ||
-           paths.path_row_id(mouse_armed) != held_id))
-        mouse_armed = SIZE_MAX;
-#endif
       should_gather_paths = false;
     }
 
@@ -22036,17 +21737,6 @@ itl_minibuffer_read(itl_le_t       *le,
                                     itl_g_le_prev_ghost_len);
         }
       }
-#if defined ITL_POSIX
-      if (is_shell_picker && itl_g_menu_mouse_is_active) {
-        size_t below = itl_g_le_prev_total_rows - itl_g_le_prev_cursor_row;
-        size_t count = has_picker_frame ? itl_g_picker_candidate_rows : 0;
-        size_t width =
-            count ? itl_g_hint_layout_cols - itl_g_picker_anchor - 1 : 0;
-        itl_mouse_frame((ptrdiff_t) (below + 1 + itl_g_picker_header_rows),
-                        itl_g_picker_window_start, count, itl_g_picker_anchor,
-                        width, below + itl_g_hint_shown_rows);
-      }
-#endif
       picker_flush_count = itl_g_flush_count;
       if (is_streamed_picker) {
         itl_g_menu_due_ms = paths.has_more_paths ? itl_monotonic_ms() + 1 : 0;
@@ -22176,18 +21866,6 @@ itl_minibuffer_read(itl_le_t       *le,
       break;
     }
     key      = itl_esc_parse(byte);
-#if defined ITL_POSIX
-    if (is_shell_picker && key == TL_KEY_MOUSE) {
-      size_t previous = itl_g_minibuffer_path_selected;
-      key = itl_mouse_menu_key(paths.count, &itl_g_minibuffer_path_selected,
-                               &mouse_armed);
-      if (previous != itl_g_minibuffer_path_selected || mouse_armed != SIZE_MAX)
-        has_selected_path = true;
-      if (key == TL_KEY_MOUSE) continue;
-    } else {
-      mouse_armed = SIZE_MAX;
-    }
-#endif
     key_kind = key & TL_MASK_KEY;
     if (itl_g_minibuffer_completes_paths) {
       if (key_kind == TL_KEY_KILL_LINE_BEFORE && query_caret <= root_length) {
@@ -22540,9 +22218,6 @@ itl_minibuffer_read(itl_le_t       *le,
     }
   }
 
-#if defined ITL_POSIX
-  if (is_shell_picker) itl_set_mouse_context(ITL_MOUSE_CONTEXT_PROMPT);
-#endif
   itl_g_minibuffer_paths = NULL;
   itl_g_picker_footer_query = NULL;
   if (itl_g_minibuffer_completes_paths) itl_ghost_clear();
@@ -23749,8 +23424,6 @@ tl_get_input(char *buffer, size_t buffer_size, const char *prompt)
   TL_ASSERT(buffer != NULL);
 
   itl_le_init(le, &itl_g_line_buffer, buffer, buffer_size, prompt);
-  itl_set_mouse_context(ITL_MOUSE_CONTEXT_PROMPT);
-  itl_g_mouse_anchor = SIZE_MAX;
   if (itl_g_predefined_line > 0) {
     le->cursor_position = itl_le_line_start_clamped(le, itl_g_predefined_line);
     itl_g_predefined_line = 0;
