@@ -394,8 +394,8 @@ typedef struct tl_completion
   const char *(*path_row_name)(size_t row);
   uint32_t (*path_row_id)(size_t row);
   size_t (*path_row_of)(uint32_t id, size_t previous_row);
-  /* Row zero inserts all glob matches; remaining rows insert one path each. */
-  bool has_glob_rows;
+  /* For a glob menu, one directory flag per row. Row zero inserts all matches. */
+  const bool *glob_row_is_directory;
 } tl_completion;
 
 /**
@@ -12189,7 +12189,8 @@ itl_menu_append_row(itl_char_buf_t *b,
                     size_t          desc_width,
                     bool            is_selected,
                     bool            should_highlight,
-                    bool            is_glob_summary)
+                    bool            is_glob_summary,
+                    bool            is_directory)
 {
   bool has_description = desc != NULL && desc[0] != '\0' && desc_width > 0;
   bool was_name_drawn  = false;
@@ -12238,8 +12239,7 @@ itl_menu_append_row(itl_char_buf_t *b,
     }
   }
 
-  if (!was_name_drawn && !is_selected && itl_g_colors_enabled &&
-      itl_menu_is_directory_name(name))
+  if (!was_name_drawn && !is_selected && itl_g_colors_enabled && is_directory)
   {
     tl_highlight_span directory_span = {0, SIZE_MAX, itl_menu_directory_sgr()};
 
@@ -12660,7 +12660,7 @@ itl_menu_candidate_name(const tl_completion *result, size_t row)
 ITL_DEF const char *
 itl_menu_row_label(const tl_completion *result, size_t row)
 {
-  return result->has_glob_rows && row == 0 ? "all matches"
+  return result->glob_row_is_directory != NULL && row == 0 ? "all matches"
                                             : itl_menu_candidate_name(result, row);
 }
 
@@ -13184,7 +13184,8 @@ itl_menu_draw(const tl_completion     *result,
         }
         itl_menu_begin_row(b, anchor, box_cols, row_cols, drawn_rows > 0);
         itl_menu_append_row(b, display_name, NULL, geometry->name_width, 0,
-                            i == selected, should_highlight, false);
+                            i == selected, should_highlight, false,
+                            itl_menu_is_directory_name(display_name));
         ++drawn_rows;
         if (end == NULL) break;
         name = end + 1;
@@ -13218,7 +13219,10 @@ itl_menu_draw(const tl_completion     *result,
 
       itl_menu_append_row(b, name, desc, geometry->name_width,
                           geometry->desc_width, i == selected,
-                          should_highlight, result->has_glob_rows && i == 0);
+                          should_highlight, result->glob_row_is_directory != NULL && i == 0,
+                          result->glob_row_is_directory != NULL
+                              ? result->glob_row_is_directory[i]
+                              : itl_menu_is_directory_name(name));
     } else if (has_count_row && i == window_end) {
       size_t count_width = has_detail ? detail_column - anchor - 1 : row_cols;
 
@@ -14233,7 +14237,7 @@ itl_menu_empty_candidates(tl_completion *result)
   result->preview               = NULL;
   result->longest_common_prefix = NULL;
   result->is_spec_completion    = false;
-  result->has_glob_rows         = false;
+  result->glob_row_is_directory = NULL;
   result->path_parent           = NULL;
 }
 
@@ -14725,7 +14729,7 @@ itl_menu_filter_base(const itl_menu_source *source,
   itl_menu_rank_mode mode = ITL_MENU_RANK_MODE_WHERE;
 
   /* Prefix filtering cannot recompute a glob or its aggregate row. */
-  if (base->has_glob_rows) return false;
+  if (base->glob_row_is_directory != NULL) return false;
 
   if (source->should_keep_best_tier) {
     mode = base->is_tier_ranked ? ITL_MENU_RANK_MODE_TIER
@@ -16134,7 +16138,7 @@ itl_completion_menu_loop(itl_le_t              *le,
           is_directory && (should_walk || itl_g_space_after_completion !=
                                               TL_SPACE_AFTER_COMPLETION_ON);
 
-      if (result.has_glob_rows && is_ctrl_enter) {
+      if (result.glob_row_is_directory != NULL && is_ctrl_enter) {
         if (!itl_completion_replace_token(le, &result, candidate)) continue;
         /* Keep the glob's rows, not another executable glob in the draft.
            Insert before any existing separator so later picks also remain

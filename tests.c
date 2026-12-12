@@ -5684,7 +5684,7 @@ test_history_menu_multiline_display(void)
 
   itl_menu_append_row(b,
                       itl_menu_display_name(names[0], display, sizeof(display)),
-                      NULL, 11, 0, false, false, false);
+                      NULL, 11, 0, false, false, false, false);
   if (!test_bytes_have(b->data, b->size, "line one...") ||
       test_bytes_have(b->data, b->size, "line two"))
   {
@@ -5709,21 +5709,21 @@ test_menu_row_colors_directories(void)
   snprintf(colored_name, sizeof(colored_name), "%sdir/", directory_sgr);
   itl_g_colors_enabled = 1;
 
-  itl_menu_append_row(b, names[0], NULL, 4, 0, false, false, false);
+  itl_menu_append_row(b, names[0], NULL, 4, 0, false, false, false, true);
   if (!test_bytes_have(b->data, b->size, colored_name)) {
     TEST_PRINTF("a directory row was not drawn in the directory color\n");
     ok = false;
   }
 
   b->size = 0;
-  itl_menu_append_row(b, names[1], NULL, 4, 0, false, false, false);
+  itl_menu_append_row(b, names[1], NULL, 4, 0, false, false, false, false);
   if (test_bytes_have(b->data, b->size, directory_sgr)) {
     TEST_PRINTF("a file row was drawn in the directory color\n");
     ok = false;
   }
 
   b->size = 0;
-  itl_menu_append_row(b, names[0], NULL, 4, 0, true, false, false);
+  itl_menu_append_row(b, names[0], NULL, 4, 0, true, false, false, true);
   if (test_bytes_have(b->data, b->size, directory_sgr)) {
     TEST_PRINTF("the selected directory row was colored\n");
     ok = false;
@@ -5731,7 +5731,7 @@ test_menu_row_colors_directories(void)
 
   b->size              = 0;
   itl_g_colors_enabled = 0;
-  itl_menu_append_row(b, names[0], NULL, 4, 0, false, false, false);
+  itl_menu_append_row(b, names[0], NULL, 4, 0, false, false, false, true);
   if (test_bytes_have(b->data, b->size, directory_sgr)) {
     TEST_PRINTF("a directory row was colored with colors disabled\n");
     ok = false;
@@ -7971,11 +7971,11 @@ test_menu_band_survives_disabled_colors(void)
   bool                     ok;
 
   itl_g_colors_enabled = 0;
-  itl_menu_append_row(b, names[0], descriptions[0], 8, 20, true, true, false);
+  itl_menu_append_row(b, names[0], descriptions[0], 8, 20, true, true, false, false);
   is_band_seen = test_bytes_have(b->data, b->size, ITL_MENU_SELECTED_SGR);
 
   ITL_CHAR_BUF_CLEAR(b);
-  itl_menu_append_row(b, names[0], descriptions[0], 8, 20, false, true, false);
+  itl_menu_append_row(b, names[0], descriptions[0], 8, 20, false, true, false, false);
   is_description_seen =
       test_bytes_have(b->data, b->size, ITL_MENU_DESCRIPTION_SGR);
 
