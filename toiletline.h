@@ -210,7 +210,8 @@ typedef enum
 
   /* Reported when a bracketed paste sequence begins. Handled internally. */
   TL_KEY_PASTE_BEGIN,
-  TL_KEY_FIND_FILE
+  TL_KEY_FIND_FILE,
+  TL_KEY_KILL_PATH_COMPONENT
 } tl_key_kind;
 
 #define TL_MOD_CTRL  (1 << 24)
@@ -385,13 +386,16 @@ typedef struct tl_completion
   bool   is_path_search;
   size_t path_query_start;
   bool   should_search_siblings;
-  const char *(*path_parent)(const char *candidate);
+  /* The host also supplies any quote needed to finish this shell word. */
+  const char *(*path_parent)(const char *candidate, char *closing_quote);
   bool has_more_paths;
   /* Fuzzy search may provide only the rows the editor asks for. The next
      name lookup or gather invalidates the borrowed name. ID 0 means no row. */
   const char *(*path_row_name)(size_t row);
   uint32_t (*path_row_id)(size_t row);
   size_t (*path_row_of)(uint32_t id, size_t previous_row);
+  /* Row zero inserts all glob matches; remaining rows insert one path each. */
+  bool has_glob_rows;
 } tl_completion;
 
 /**
@@ -5682,6 +5686,7 @@ itl_alt_key(uint8_t byte)
   case 'l':  return TL_KEY_DOWNCASE_WORD;
   case 'c':  return TL_KEY_CAPITALIZE_WORD;
   case '\\': return TL_KEY_DELETE_SPACES;
+  case '/':  return TL_KEY_KILL_PATH_COMPONENT;
 
   case '.':
   case '_': return TL_KEY_LAST_ARGUMENT;
@@ -6420,6 +6425,8 @@ static const itl_emacs_command itl_emacs_commands[] = {
      "swap the two words around the caret"                                                            },
     {"undo",                    TL_KEY_UNDO,                    "undo the last change"                },
     {"undo-redo",               TL_KEY_REDO,                    "redo the last undone change"         },
+    {"unix-filename-rubout",    TL_KEY_KILL_PATH_COMPONENT,
+     "kill the preceding filename component"},
     {"unix-line-discard",       TL_KEY_KILL_LINE_BEFORE,
      "kill from the start of the row to the caret"                                                    },
     {"upcase-word",             TL_KEY_UPCASE_WORD,             "uppercase the next word"             },
@@ -12181,7 +12188,8 @@ itl_menu_append_row(itl_char_buf_t *b,
                     size_t          name_width,
                     size_t          desc_width,
                     bool            is_selected,
-                    bool            should_highlight)
+                    bool            should_highlight,
+                    bool            is_glob_summary)
 {
   bool has_description = desc != NULL && desc[0] != '\0' && desc_width > 0;
   bool was_name_drawn  = false;
@@ -12198,7 +12206,17 @@ itl_menu_append_row(itl_char_buf_t *b,
     itl_char_buf_append_cstr(b, itl_menu_row_prefix());
   }
 
-  if (should_highlight && !is_selected && itl_should_run_highlight()) {
+  if (is_glob_summary && itl_g_colors_enabled) {
+    /* Keep the selection visible without reversing the white foreground. */
+    const char *style = is_selected && !itl_term_supports_256_color()
+                            ? "\x1b[27;1;37;44m" : "\x1b[1;37m";
+    itl_char_buf_append_cstr(b, style);
+    itl_menu_append_cell(b, name, name_width, has_description);
+    if (!is_selected) itl_char_buf_append_cstr(b, ITL_HIGHLIGHT_RESET);
+    was_name_drawn = true;
+  }
+
+  if (!was_name_drawn && should_highlight && !is_selected && itl_should_run_highlight()) {
     tl_highlight_span name_spans[ITL_HIGHLIGHT_MAX_SPANS];
     tl_highlight      hl;
 
@@ -12639,6 +12657,13 @@ itl_menu_candidate_name(const tl_completion *result, size_t row)
   return result->candidates[row];
 }
 
+ITL_DEF const char *
+itl_menu_row_label(const tl_completion *result, size_t row)
+{
+  return result->has_glob_rows && row == 0 ? "all matches"
+                                            : itl_menu_candidate_name(result, row);
+}
+
 ITL_DEF size_t
 itl_menu_name_width_of(const tl_completion *result,
                        bool                 is_history,
@@ -12650,7 +12675,7 @@ itl_menu_name_width_of(const tl_completion *result,
   size_t i;
 
   for (i = first; i - first < count; ++i) {
-    const char *name = itl_menu_candidate_name(result, i);
+    const char *name = itl_menu_row_label(result, i);
     if (name == NULL) continue;
     size_t width;
 
@@ -13159,7 +13184,7 @@ itl_menu_draw(const tl_completion     *result,
         }
         itl_menu_begin_row(b, anchor, box_cols, row_cols, drawn_rows > 0);
         itl_menu_append_row(b, display_name, NULL, geometry->name_width, 0,
-                            i == selected, should_highlight);
+                            i == selected, should_highlight, false);
         ++drawn_rows;
         if (end == NULL) break;
         name = end + 1;
@@ -13185,7 +13210,7 @@ itl_menu_draw(const tl_completion     *result,
     itl_menu_begin_row(b, anchor, has_detail ? row_cols : box_cols, row_cols,
                        drawn_rows > 0);
     if (i < window_end) {
-      const char *name = itl_menu_candidate_name(result, i);
+      const char *name = itl_menu_row_label(result, i);
       name = itl_menu_display_name(name != NULL ? name : "", name_storage,
                                    sizeof(name_storage));
       const char *desc =
@@ -13193,7 +13218,7 @@ itl_menu_draw(const tl_completion     *result,
 
       itl_menu_append_row(b, name, desc, geometry->name_width,
                           geometry->desc_width, i == selected,
-                          should_highlight);
+                          should_highlight, result->has_glob_rows && i == 0);
     } else if (has_count_row && i == window_end) {
       size_t count_width = has_detail ? detail_column - anchor - 1 : row_cols;
 
@@ -14208,6 +14233,7 @@ itl_menu_empty_candidates(tl_completion *result)
   result->preview               = NULL;
   result->longest_common_prefix = NULL;
   result->is_spec_completion    = false;
+  result->has_glob_rows         = false;
   result->path_parent           = NULL;
 }
 
@@ -14697,6 +14723,9 @@ itl_menu_filter_base(const itl_menu_source *source,
                      tl_completion         *result)
 {
   itl_menu_rank_mode mode = ITL_MENU_RANK_MODE_WHERE;
+
+  /* Prefix filtering cannot recompute a glob or its aggregate row. */
+  if (base->has_glob_rows) return false;
 
   if (source->should_keep_best_tier) {
     mode = base->is_tier_ranked ? ITL_MENU_RANK_MODE_TIER
@@ -16105,6 +16134,24 @@ itl_completion_menu_loop(itl_le_t              *le,
           is_directory && (should_walk || itl_g_space_after_completion !=
                                               TL_SPACE_AFTER_COMPLETION_ON);
 
+      if (result.has_glob_rows && is_ctrl_enter) {
+        if (!itl_completion_replace_token(le, &result, candidate)) continue;
+        /* Keep the glob's rows, not another executable glob in the draft.
+           Insert before any existing separator so later picks also remain
+           separate from the untouched arguments to the right. */
+        itl_g_undo_insert_run_open = true;
+        bool has_separator = itl_le_insert(le, itl_utf8_parse(' '));
+        itl_g_undo_insert_run_open = false;
+        if (!has_separator) return TL_SUCCESS;
+        result.token_start            = le->cursor_position;
+        result.token_end              = le->cursor_position;
+        accepted_count                = 0;
+        itl_g_menu_is_next_word       = true;
+        itl_g_tty_should_refresh_text = true;
+        previewed                     = (size_t) -1;
+        continue;
+      }
+
       if (is_path_search && is_ctrl_enter) {
         if (!itl_menu_accept_fuzzy_path(le, &result, candidate)) continue;
         accepted_count                = 0;
@@ -16117,18 +16164,40 @@ itl_completion_menu_loop(itl_le_t              *le,
       const char *parent            = NULL;
       const char *path_key          = NULL;
       char       *accepted_path_key = NULL;
+      char        closing_quote     = 0;
 
-      if (is_ctrl_enter && !is_directory && !result.is_space_suppressed &&
-          itl_g_space_after_completion != TL_SPACE_AFTER_COMPLETION_OFF &&
-          result.path_parent != NULL && result.detail_keys != NULL)
+      if (is_ctrl_enter && result.path_parent != NULL &&
+          result.detail_keys != NULL)
       {
         path_key = result.detail_keys[selected];
-        if (path_key != NULL) parent = result.path_parent(candidate);
+        if (path_key != NULL) {
+          parent = result.path_parent(candidate, &closing_quote);
+        }
+        if (parent != NULL) {
+          size_t end = ITL_MIN(result.token_end, le->line->length);
+          size_t remaining = le->line->size;
+          for (size_t i = token_start; i < end; ++i) {
+            remaining -= le->line->chars[i].size;
+          }
+          size_t needed = strlen(candidate) + (closing_quote != 0) + 1 +
+                          strlen(parent);
+          if (end < le->line->length &&
+              !ITL_CHAR_IS_SPACE(le->line->chars[end].bytes[0])) ++needed;
+          if (needed >= le->out_size - remaining) {
+            continue;
+          }
+          should_descend = false;
+        }
       }
 
       if (!itl_completion_replace_token(le, &result, candidate)) {
         if (is_path_search && key == TL_KEY_TAB) continue;
         return TL_SUCCESS;
+      }
+      if (parent != NULL && closing_quote != 0) {
+        itl_g_undo_insert_run_open = true;
+        itl_le_insert(le, itl_utf8_parse((uint8_t) closing_quote));
+        itl_g_undo_insert_run_open = false;
       }
       if (is_path_search) {
         if (key == TL_KEY_TAB) {
@@ -16195,9 +16264,7 @@ itl_completion_menu_loop(itl_le_t              *le,
       if (is_ctrl_enter) {
         size_t next_word = le->cursor_position;
 
-        if (parent != NULL &&
-            strlen(parent) < le->out_size - le->line->size - 1)
-        {
+        if (parent != NULL) {
           size_t key_size   = strlen(path_key) + 1;
           accepted_path_key = (char *) itl_malloc(key_size);
           memcpy(accepted_path_key, path_key, key_size);
@@ -17933,6 +18000,24 @@ itl_le_key_handle_bounded(itl_le_t *le, int esc, size_t delete_limit)
       ITL_LE_ERASE_BACKWARD(le, 1);
     } else {
       itl_le_kill(le, line_end - le->cursor_position, false, previous_action);
+    }
+  } break;
+
+  case TL_KEY_KILL_PATH_COMPONENT: {
+    size_t start = le->cursor_position;
+    bool   found_name = false;
+    while (start > 0) {
+      const itl_utf8_t *ch = &le->line->chars[start - 1];
+      if (ch->size == 1 && ITL_CHAR_IS_SPACE(ch->bytes[0])) break;
+      if (ch->size == 1 && itl_byte_is_path_separator(ch->bytes[0])) {
+        if (found_name) break;
+      } else {
+        found_name = true;
+      }
+      --start;
+    }
+    if (start < le->cursor_position) {
+      itl_le_kill(le, le->cursor_position - start, true, previous_action);
     }
   } break;
 
@@ -21663,6 +21748,10 @@ itl_minibuffer_read(itl_le_t       *le,
   tl_completion paths               = ITL_ZERO_INIT;
   bool          should_gather_paths = itl_g_minibuffer_completes_paths;
   bool is_shell_picker = should_gather_paths && itl_g_file_picker_quote != NULL;
+#if defined ITL_POSIX
+  bool kept_modifiers = itl_g_keep_menu_modifiers;
+  if (is_shell_picker) itl_g_keep_menu_modifiers = true;
+#endif
   bool can_insert_path = true;
   bool is_streamed_picker =
       should_gather_paths && itl_g_file_picker_gather != NULL;
@@ -21674,6 +21763,7 @@ itl_minibuffer_read(itl_le_t       *le,
   size_t   root_length               = 0;
   uint64_t saved_menu_due            = itl_g_menu_due_ms;
   bool     has_selected_path         = false;
+  bool has_inserted_path = false;
   bool     has_completed_path_prefix = false;
   bool     has_picker_frame          = false;
   size_t   picker_flush_count        = 0;
@@ -21892,7 +21982,7 @@ itl_minibuffer_read(itl_le_t       *le,
         !itl_input_is_pending()
 #endif
     ) {
-      *was_escaped = true;
+      *was_escaped = !has_inserted_path;
       break;
     }
     key      = itl_esc_parse(byte);
@@ -21924,7 +22014,9 @@ itl_minibuffer_read(itl_le_t       *le,
         continue;
       }
     }
-    if (is_file_browser && (key == TL_KEY_ENTER || key == TL_KEY_TAB)) {
+    bool keep_picking = is_shell_picker && key == (TL_KEY_ENTER | TL_MOD_CTRL);
+    if (is_file_browser && (key == TL_KEY_ENTER || key == TL_KEY_TAB ||
+                            keep_picking)) {
       if (paths.count == 0) {
         itl_le_flash(le);
         continue;
@@ -21942,6 +22034,12 @@ itl_minibuffer_read(itl_le_t       *le,
             itl_picker_insert_at(le, path, picker_position, picker_end))
         {
           saved_cursor = le->cursor_position;
+          if (keep_picking) {
+            picker_position = picker_end = saved_cursor;
+            has_inserted_path = true;
+            has_picker_frame = false;
+            continue;
+          }
           break;
         }
         continue;
@@ -22248,6 +22346,9 @@ itl_minibuffer_read(itl_le_t       *le,
     }
   }
 
+#if defined ITL_POSIX
+  itl_g_keep_menu_modifiers = kept_modifiers;
+#endif
   itl_g_minibuffer_paths = NULL;
   itl_g_picker_footer_query = NULL;
   if (itl_g_minibuffer_completes_paths) itl_ghost_clear();
