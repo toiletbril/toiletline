@@ -2109,13 +2109,7 @@ itl_utf8_equal(itl_utf8_t ch1, itl_utf8_t ch2)
 {
   TL_ASSERT(ch1.size <= 4 && ch2.size <= 4);
 
-  if (ch1.size != ch2.size ||
-      memcmp(ch1.bytes, ch2.bytes, ch1.size * sizeof(uint8_t)) != 0)
-  {
-    return false;
-  }
-
-  return true;
+  return ch1.size == ch2.size && memcmp(ch1.bytes, ch2.bytes, ch1.size) == 0;
 }
 
 ITL_DEF uint8_t
@@ -4425,11 +4419,7 @@ itl_history_append_read_buffer(size_t      previous_file_size,
     return;
   }
 
-  itl_char_buf_reserve(itl_g_history_read_buffer,
-                       itl_g_history_read_buffer->size + data_size);
-  memcpy(itl_g_history_read_buffer->data + itl_g_history_read_buffer->size,
-         data, data_size);
-  itl_g_history_read_buffer->size += data_size;
+  itl_char_buf_append_bytes(itl_g_history_read_buffer, data, data_size);
 
   if (itl_g_history_count == 0) return;
   retained_offset = itl_g_history_offsets[itl_g_history_head];
@@ -6615,11 +6605,7 @@ ITL_DEF void
 itl_flash_sleep(void)
 {
 #if defined ITL_POSIX
-  struct pollfd unused_fd;
-  unused_fd.fd      = -1;
-  unused_fd.events  = 0;
-  unused_fd.revents = 0;
-  poll(&unused_fd, 0, ITL_FLASH_HOLD_MS);
+  poll(NULL, 0, ITL_FLASH_HOLD_MS);
 #elif defined ITL_WIN32
   Sleep(ITL_FLASH_HOLD_MS);
 #endif
@@ -19202,11 +19188,11 @@ itl_vi_move_paragraph(itl_le_t *le, bool is_forward)
   if (is_forward) {
     position = itl_le_line_end_of(le, position);
     while (position < le->line->length) {
-      position += 1;
-      if (itl_le_line_end_of(le, position) == position) {
+      size_t line_start = position + 1;
+      position = itl_le_line_end_of(le, line_start);
+      if (position == line_start) {
         break;
       }
-      position = itl_le_line_end_of(le, position);
     }
   } else {
     position = itl_le_line_start_of(le, position);
