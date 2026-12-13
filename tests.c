@@ -9736,9 +9736,10 @@ test_prefix_hint_lists_the_waiting_keys(void)
   ok &= test_hint_is("  pressed M-x\n  enter to run the command, tab to "
                      "complete it\n  undo  undo the last change\n"
                      "  undo-redo  redo the last undone change\n"
+                     "  unix-filename-rubout  kill the preceding filename component\n"
                      "  unix-line-discard  kill from the start of the row to "
                      "the caret\n  upcase-word  uppercase the next word",
-                     200, "M-x four matches");
+                     200, "M-x u commands");
   itl_g_minibuffer_text = "";
   {
     char   hint[4096];
