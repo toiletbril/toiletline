@@ -21990,6 +21990,13 @@ itl_minibuffer_read(itl_le_t       *le,
           query_caret = previous_codepoint_position(text, query_caret);
         continue;
       }
+      if (key == TL_KEY_RIGHT && query_caret < text_length) {
+        itl_utf8_t ch;
+        query_caret += itl_utf8_decode_at(text + query_caret,
+                                         text_length - query_caret, &ch)
+                           ? ch.size : 1;
+        continue;
+      }
       if (key == (TL_KEY_LEFT | TL_MOD_CTRL)) {
         query_caret = itl_path_component_start(text, query_caret);
         continue;
