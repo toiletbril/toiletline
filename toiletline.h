@@ -21981,27 +21981,25 @@ itl_minibuffer_read(itl_le_t       *le,
       if (key_kind == TL_KEY_KILL_LINE_BEFORE && query_caret <= root_length) {
         continue;
       }
-      if (key == TL_KEY_HOME || key == TL_KEY_END) {
-        query_caret = key == TL_KEY_HOME ? root_length : text_length;
-        continue;
-      }
-      if (key == TL_KEY_LEFT) {
+      switch (key) {
+      case TL_KEY_HOME: query_caret = root_length; continue;
+      case TL_KEY_END: query_caret = text_length; continue;
+      case TL_KEY_LEFT:
         if (query_caret > 0)
           query_caret = previous_codepoint_position(text, query_caret);
         continue;
-      }
-      if (key == TL_KEY_RIGHT && query_caret < text_length) {
+      case TL_KEY_RIGHT: {
+        if (query_caret == text_length) break;
         itl_utf8_t ch;
         query_caret += itl_utf8_decode_at(text + query_caret,
                                          text_length - query_caret, &ch)
                            ? ch.size : 1;
         continue;
       }
-      if (key == (TL_KEY_LEFT | TL_MOD_CTRL)) {
+      case TL_KEY_LEFT | TL_MOD_CTRL:
         query_caret = itl_path_component_start(text, query_caret);
         continue;
-      }
-      if (key == (TL_KEY_RIGHT | TL_MOD_CTRL)) {
+      case TL_KEY_RIGHT | TL_MOD_CTRL:
         while (query_caret < text_length &&
                itl_byte_is_path_separator((uint8_t) text[query_caret]))
           ++query_caret;
@@ -22185,9 +22183,9 @@ itl_minibuffer_read(itl_le_t       *le,
           has_selected_path = false;
           has_completed_path_prefix = false;
         }
+        itl_minibuffer_shrink_root(text, &root_length, query_caret, text_length);
         text[query_caret] = '\0';
         text_length       = query_caret;
-        if (query_caret < root_length) root_length = query_caret;
         has_overflowed      = false;
         should_gather_paths = true;
         break;
@@ -22248,7 +22246,6 @@ itl_minibuffer_read(itl_le_t       *le,
         has_overflowed            = false;
         has_selected_path         = false;
         has_completed_path_prefix = false;
-        should_gather_paths       = false;
         break;
       }
       if (is_path && (key & TL_MOD_CTRL) != 0) {
