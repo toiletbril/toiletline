@@ -8718,6 +8718,35 @@ test_vi_counted_j(void)
 }
 
 static bool
+test_multiline_confirmation_respects_backslash_parity(void)
+{
+  char out_buffer[BUFFER_SIZE];
+  itl_le_t le = ITL_ZERO_INIT;
+  itl_string_t *line = itl_string_alloc();
+  bool ok;
+  size_t saved_key_serial = itl_g_key_serial;
+
+  itl_le_init(&le, line, out_buffer, sizeof(out_buffer), NULL);
+  ITL_STRING_FROM_CSTR(line, "a\\\\\nb");
+  le.cursor_position = line->length;
+  itl_g_confirm_key = 0;
+  ok = itl_le_key_handle(&le, TL_KEY_ENTER) == TL_SUCCESS;
+  itl_g_key_serial++;
+  ok &= itl_le_key_handle(&le, TL_KEY_ENTER) == TL_PRESSED_ENTER;
+
+  ITL_STRING_FROM_CSTR(line, "a\\\nb");
+  le.cursor_position = line->length;
+  ok &= itl_le_key_handle(&le, TL_KEY_ENTER) == TL_PRESSED_ENTER;
+
+  itl_g_key_serial = saved_key_serial;
+  itl_g_confirm_key = 0;
+  itl_g_editor_message[0] = '\0';
+  ITL_STRING_FREE(line);
+
+  return ok;
+}
+
+static bool
 test_wrap_lines_fills_paragraphs(void)
 {
   char          out_buffer[BUFFER_SIZE];
@@ -11105,6 +11134,7 @@ static test_case_t test_cases[] = {
     DEFINE_TEST_CASE(test_option_commands),
     DEFINE_TEST_CASE(test_vi_go_to_line),
     DEFINE_TEST_CASE(test_vi_counted_j),
+    DEFINE_TEST_CASE(test_multiline_confirmation_respects_backslash_parity),
     DEFINE_TEST_CASE(test_wrap_lines_fills_paragraphs),
     DEFINE_TEST_CASE(test_find_wraps_and_folds_case),
     DEFINE_TEST_CASE(test_format_commands),

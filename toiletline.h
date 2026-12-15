@@ -17391,6 +17391,19 @@ itl_le_is_unsaved(const itl_le_t *le)
                                  strlen(itl_g_saved_text));
 }
 
+ITL_DEF bool
+itl_le_has_continuation_before(const itl_le_t *le, size_t position)
+{
+  size_t backslash_count = 0;
+
+  while (position > 0 && ITL_LE_IS_BACKSLASH(le->line->chars[position - 1])) {
+    position--;
+    backslash_count++;
+  }
+
+  return backslash_count % 2 == 1;
+}
+
 /* An edited buffer of several lines, none of them joined by a backslash, is
    easy to lose, so leaving it for history or submitting it takes a second
    press. A recalled entry left as it was takes one. A file host's buffer
@@ -17411,7 +17424,7 @@ itl_le_should_confirm(const itl_le_t *le)
     if (le->line->chars[i].size != 1 || le->line->chars[i].bytes[0] != '\n') {
       continue;
     }
-    if (i > 0 && ITL_LE_IS_BACKSLASH(le->line->chars[i - 1])) {
+    if (itl_le_has_continuation_before(le, i)) {
       return false;
     }
     has_line_break = true;
@@ -17910,15 +17923,7 @@ itl_le_key_handle_bounded(itl_le_t *le, int esc, size_t delete_limit)
        with text after it submits the line instead, and so does an even run,
        where the last backslash is itself escaped. */
     if (!should_insert_newline && le->cursor_position == le->line->length) {
-      size_t backslash_count = 0;
-
-      while (backslash_count < le->cursor_position &&
-             ITL_LE_IS_BACKSLASH(
-                 le->line->chars[le->cursor_position - backslash_count - 1]))
-      {
-        backslash_count += 1;
-      }
-      should_insert_newline = backslash_count % 2 == 1;
+      should_insert_newline = itl_le_has_continuation_before(le, le->cursor_position);
     }
     /* A bare newline always submits. Real pastes arrive inside the bracketed
        paste markers requested at raw enter, and a terminal without them
