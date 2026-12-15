@@ -22622,13 +22622,6 @@ ITL_DEF ITL_THREAD_LOCAL char             itl_g_emacs_last_value[64];
 
 ITL_DEF ITL_THREAD_LOCAL size_t itl_g_emacs_last_line_number = 1;
 
-typedef enum
-{
-  ITL_UNSAVED_CANCEL,
-  ITL_UNSAVED_SAVE,
-  ITL_UNSAVED_DISCARD
-} itl_unsaved_choice;
-
 ITL_DEF tl_status_code
 itl_emacs_find_file(itl_le_t *le, const char *path)
 {
@@ -22644,8 +22637,7 @@ itl_emacs_find_file(itl_le_t *le, const char *path)
   }
   if (le->line->size >= le->out_size) return TL_ERROR_SIZE;
   if (itl_le_is_unsaved(le)) {
-    itl_unsaved_choice choice = ITL_UNSAVED_CANCEL;
-    char               answer[16];
+    char answer[16];
 
     while (true) {
       itl_g_minibuffer_hint = "enter save, discard, or cancel";
@@ -22655,28 +22647,23 @@ itl_emacs_find_file(itl_le_t *le, const char *path)
           answer[0] == '\0' || strcmp(answer, "c") == 0 ||
           strcmp(answer, "cancel") == 0)
       {
+        return TL_SUCCESS;
+      }
+      if (strcmp(answer, "d") == 0 || strcmp(answer, "discard") == 0) {
         break;
       }
       if (strcmp(answer, "s") == 0 || strcmp(answer, "save") == 0) {
-        choice = ITL_UNSAVED_SAVE;
-        break;
-      }
-      if (strcmp(answer, "d") == 0 || strcmp(answer, "discard") == 0) {
-        choice = ITL_UNSAVED_DISCARD;
+        if (itl_g_save_callback == NULL) {
+          strcpy(itl_g_editor_message, "saving is unavailable");
+          itl_le_flash(le);
+
+          return TL_SUCCESS;
+        }
+        if (!itl_le_save(le)) return TL_SUCCESS;
+        should_accept_current = true;
         break;
       }
       itl_le_flash(le);
-    }
-    if (choice == ITL_UNSAVED_CANCEL) return TL_SUCCESS;
-    if (choice == ITL_UNSAVED_SAVE) {
-      if (itl_g_save_callback == NULL) {
-        strcpy(itl_g_editor_message, "saving is unavailable");
-        itl_le_flash(le);
-
-        return TL_SUCCESS;
-      }
-      if (!itl_le_save(le)) return TL_SUCCESS;
-      should_accept_current = true;
     }
   }
   is_prepared = itl_g_open_file_callback(path, should_accept_current, &message);
@@ -23297,16 +23284,11 @@ itl_vi_command_dispatch(itl_le_t *le, uint8_t byte, int key)
   default: break;
   }
 
-  if (byte >= '1' && byte <= '9') {
+  if (byte >= '0' && byte <= '9' &&
+      (byte != '0' || itl_g_vi_pending_count > 0))
+  {
     itl_g_vi_pending_count =
         itl_g_vi_pending_count * 10 + (size_t) (byte - '0');
-    if (itl_g_vi_pending_count > ITL_STRING_MAX_LEN) {
-      itl_g_vi_pending_count = ITL_STRING_MAX_LEN;
-    }
-    return TL_SUCCESS;
-  }
-  if (byte == '0' && itl_g_vi_pending_count > 0) {
-    itl_g_vi_pending_count *= 10;
     if (itl_g_vi_pending_count > ITL_STRING_MAX_LEN) {
       itl_g_vi_pending_count = ITL_STRING_MAX_LEN;
     }
