@@ -11804,6 +11804,8 @@ itl_le_key_handle(itl_le_t *le, int esc);
 ITL_DEF tl_status_code
 itl_le_key_handle_bounded(itl_le_t *le, int esc, size_t delete_limit);
 ITL_DEF void
+itl_le_read_paste(itl_le_t *le);
+ITL_DEF void
 itl_vi_move_paragraph(itl_le_t *le, bool is_forward);
 ITL_DEF void
 itl_le_fill_paragraph(itl_le_t *le);
@@ -17715,6 +17717,14 @@ itl_le_key_handle_bounded(itl_le_t *le, int esc, size_t delete_limit)
   itl_g_tty_should_refresh_text = true;
 
   switch (esc & TL_MASK_KEY) {
+  case TL_KEY_PASTE_BEGIN:
+    itl_ghost_clear();
+    itl_le_end_insertion_walk();
+    itl_g_is_reading_paste = true;
+    itl_le_read_paste(le);
+    itl_g_is_reading_paste = false;
+    break;
+
   case TL_KEY_TAB: {
     tl_status_code completion_code = TL_SUCCESS;
 
@@ -20553,9 +20563,7 @@ itl_emacs_selection_loop(itl_le_t *le, size_t anchor)
 
     if (kind == TL_KEY_PASTE_BEGIN) {
       itl_le_erase_selection(le, start, end);
-      itl_g_is_reading_paste = true;
-      itl_le_read_paste(le);
-      itl_g_is_reading_paste = false;
+      itl_le_key_handle(le, key);
       itl_le_tty_refresh(le);
       return TL_SUCCESS;
     }
@@ -20658,7 +20666,8 @@ itl_emacs_multicursor_loop(itl_le_t *le, const itl_string_t *paste)
     kind = key & TL_MASK_KEY;
 
     if (kind == TL_KEY_ENTER || kind == TL_KEY_EOF ||
-        kind == TL_KEY_INTERRUPT || kind == TL_KEY_SUSPEND)
+        kind == TL_KEY_INTERRUPT || kind == TL_KEY_SUSPEND ||
+        kind == TL_KEY_PASTE_BEGIN)
     {
       itl_search_spans_clear();
       itl_g_multicursor_active      = false;
@@ -23684,13 +23693,7 @@ tl_get_input(char *buffer, size_t buffer_size, const char *prompt)
     }
 
     if ((input_type & TL_MASK_KEY) == TL_KEY_PASTE_BEGIN) {
-      /* A paste replaces the token wholesale, so the stale ghost is dropped. */
-      itl_ghost_clear();
-      itl_le_end_insertion_walk();
-      itl_g_is_reading_paste = true;
-      itl_le_read_paste(le);
-      itl_g_is_reading_paste        = false;
-      itl_g_tty_should_refresh_text = true;
+      itl_le_key_handle(le, input_type);
     } else if ((itl_g_edit_mode == TL_EDIT_MODE_EMACS ||
                 itl_g_edit_mode == TL_EDIT_MODE_VI_INSERT) &&
                (((input_type & TL_MASK_KEY) == TL_KEY_HISTORY_SEARCH &&
