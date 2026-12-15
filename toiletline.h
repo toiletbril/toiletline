@@ -14863,6 +14863,7 @@ itl_menu_cache_store(const itl_le_t              *le,
   char                *cursor;
 
   if (!itl_g_menu_cache_is_open || !source->should_keep_best_tier ||
+      base->glob_row_is_directory != NULL ||
       base->token_end != le->cursor_position ||
       !itl_menu_cache_split(le, base->token_start, line, sizeof(line),
                             &token_byte, &cursor_byte))
